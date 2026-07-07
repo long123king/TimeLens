@@ -32,9 +32,11 @@
 import {
   computePositionsInRange,
   positionToFraction,
+  posAtFraction,
   buildPositionFlameTree,
   renderPositionFlameRow,
   fitRowHeight,
+  formatPos,
   DEFAULT_ROW_HEIGHT,
   DEFAULT_FONT_SIZE,
   DEFAULT_MIN_BOX_WIDTH,
@@ -416,33 +418,11 @@ export default class TimelineFlameView {
     return positionToFraction(view, full.start, full.end);
   }
 
-  _posAtFraction(full, fraction) {
-    if (!full?.start?.major || !full?.end?.major) return null;
-    try {
-      const sm = BigInt(full.start.major) * 1000000n + BigInt(full.start.minor ?? 0);
-      const em = BigInt(full.end.major) * 1000000n + BigInt(full.end.minor ?? 0);
-      const span = em - sm;
-      if (span <= 0n) return { major: full.start.major, minor: full.start.minor ?? 0 };
-      const clamped = Math.max(0, Math.min(1, fraction));
-      const v = sm + BigInt(Math.round(Number(span) * clamped));
-      return { major: (v / 1000000n).toString(), minor: Number(v % 1000000n) };
-    } catch {
-      return null;
-    }
-  }
+  // _posAtFraction delegated to utils.posAtFraction.
 
   // Format a {major, minor} TTD position as (hex_major:hex_minor) with no
   // 0x prefix. Used by the hover tooltip to show the rect's trace range.
-  _fmtPos(pos) {
-    if (!pos) return '(?)';
-    try {
-      const majorHex = BigInt(pos.major).toString(16);
-      const minorHex = Number(pos.minor ?? 0).toString(16);
-      return `(${majorHex}:${minorHex})`;
-    } catch {
-      return '(?)';
-    }
-  }
+  // (now delegated to utils.formatPos)
 
   /**
    * Sample-fetch dispatcher. Routes to the replay fast path
@@ -528,7 +508,7 @@ export default class TimelineFlameView {
     const b = Math.max(0, Math.min(1, fracEnd));
     if (b <= a) return;
     const n = Math.max(1, Math.min(MAX_LIFETIME_SAMPLES, Math.round(targetCount)));
-    const positions = computePositionsInRange(n, this._posAtFraction(range, a), this._posAtFraction(range, b));
+    const positions = computePositionsInRange(n, posAtFraction(range, a), posAtFraction(range, b));
     if (positions.length === 0) return;
 
     const missing = [];
@@ -871,8 +851,8 @@ export default class TimelineFlameView {
     await this._ensureViewportDensity(fracStart, fracEnd, want);
     this.onRecordRefine?.({
       threadId: this._threadId,
-      viewStart: this._posAtFraction(this._threadRange, fracStart),
-      viewEnd: this._posAtFraction(this._threadRange, fracEnd),
+      viewStart: posAtFraction(this._threadRange, fracStart),
+      viewEnd: posAtFraction(this._threadRange, fracEnd),
       samples: want,
     });
   }
@@ -1051,10 +1031,10 @@ export default class TimelineFlameView {
       const pct = frameEl.dataset.pct || '';
       const startFrac = Number(frameEl.dataset.startFrac ?? '0');
       const endFrac = Number(frameEl.dataset.endFrac ?? '0');
-      const startPos = this._threadRange ? this._posAtFraction(this._threadRange, startFrac) : null;
-      const endPos   = this._threadRange ? this._posAtFraction(this._threadRange, endFrac)   : null;
+      const startPos = this._threadRange ? posAtFraction(this._threadRange, startFrac) : null;
+      const endPos   = this._threadRange ? posAtFraction(this._threadRange, endFrac)   : null;
       const rangeStr = startPos && endPos
-        ? `<br>range: ${this._fmtPos(startPos)} → ${this._fmtPos(endPos)}`
+        ? `<br>range: ${formatPos(startPos)} → ${formatPos(endPos)}`
         : '';
       this._tooltipEl.innerHTML =
         `<strong>${this._esc(name)}</strong><br>${count} samples (${pct}%)${rangeStr}`;
@@ -1090,8 +1070,8 @@ export default class TimelineFlameView {
     if (!this.onRecordZoom) return;
     if (!this._threadId || !this._threadRange) return;
     const { fracStart, fracEnd } = this._visibleFractionRange();
-    const viewStart = this._posAtFraction(this._threadRange, fracStart);
-    const viewEnd = this._posAtFraction(this._threadRange, fracEnd);
+    const viewStart = posAtFraction(this._threadRange, fracStart);
+    const viewEnd = posAtFraction(this._threadRange, fracEnd);
     this.onRecordZoom({
       threadId: this._threadId,
       level: Math.round(Math.log2(this._viewportScale) * 10) / 10,

@@ -7,6 +7,22 @@
 export const DEFAULT_ROW_HEIGHT = 14;
 export const DEFAULT_FONT_SIZE = 9;
 export const DEFAULT_MIN_BOX_WIDTH = 1.5;
+export const DEFAULT_MIN_ROW_HEIGHT = 6;
+
+/**
+ * Format a {major, minor} TTD position as `(hex_major:hex_minor)` with no
+ * `0x` prefix — used by hover tooltips to show a frame's trace range.
+ */
+export function formatPos(pos) {
+  if (!pos) return '(?)';
+  try {
+    const majorHex = BigInt(pos.major).toString(16);
+    const minorHex = Number(pos.minor ?? 0).toString(16);
+    return `(${majorHex}:${minorHex})`;
+  } catch {
+    return '(?)';
+  }
+}
 
 /**
  * Evenly distribute `count` sample positions across [start, end]. Works on
@@ -61,6 +77,26 @@ export function positionToFraction(pos, first, last) {
     return Math.max(0, Math.min(1, frac));
   } catch {
     return 0;
+  }
+}
+
+/**
+ * Inverse of positionToFraction — turn a 0..1 fraction of a {start, end}
+ * range back into the corresponding {major, minor} position. Clamps the
+ * fraction to [0,1] and falls back to the range start on degenerate spans.
+ */
+export function posAtFraction(fullRange, fraction) {
+  if (!fullRange?.start?.major || !fullRange?.end?.major) return null;
+  try {
+    const sm = BigInt(fullRange.start.major) * 1000000n + BigInt(fullRange.start.minor ?? 0);
+    const em = BigInt(fullRange.end.major) * 1000000n + BigInt(fullRange.end.minor ?? 0);
+    const span = em - sm;
+    if (span <= 0n) return { major: fullRange.start.major, minor: fullRange.start.minor ?? 0 };
+    const clamped = Math.max(0, Math.min(1, fraction));
+    const v = sm + BigInt(Math.round(Number(span) * clamped));
+    return { major: (v / 1000000n).toString(), minor: Number(v % 1000000n) };
+  } catch {
+    return null;
   }
 }
 
@@ -444,8 +480,12 @@ function renderPositionFlameNode(svg, node, depth, svgWidth, svgHeight, maxDepth
     const rect = svg.ownerDocument.createElementNS('http://www.w3.org/2000/svg', 'rect');
     rect.setAttribute('x', String(x));
     rect.setAttribute('y', String(y));
-    rect.setAttribute('width', String(Math.max(0, w - 0.5)));
-    rect.setAttribute('height', String(rowHeight - 1));
+    // Rects use the full w / rowHeight (no insets). Adjacent bars touch on
+    // the edge and the 0.3px dark stroke provides the visual separator.
+    // Keeping dimensions exact lets HTML label overlays match rect bounds
+    // without per-pixel coordinate math.
+    rect.setAttribute('width', String(Math.max(0, w)));
+    rect.setAttribute('height', String(rowHeight));
     rect.setAttribute('fill', colorForName(node.name));
     rect.setAttribute('stroke', '#1a1a2e');
     rect.setAttribute('stroke-width', '0.3');

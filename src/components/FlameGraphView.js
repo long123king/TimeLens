@@ -3,17 +3,28 @@
  *
  * Each thread gets its own compact flame graph row, sampled within
  * that thread's lifetime range. Rows are sorted by first activity.
- * Caller at bottom, callee at top.
+ *
+ * Layout: position-aware. Each frame is placed at the fraction of the
+ * thread lifetime where its sample was captured — same semantics as the
+ * Timeline tab. So a function that only ran in the last quarter of the
+ * trace appears in the last quarter of its row (instead of being shown
+ * count-proportionally).
+ *
+ * Vertical: caller at bottom, callees on top. Row height auto-compresses
+ * for deep trees so each row never overflows vertically.
+ *
+ * Shared data path with TimelineFlameView: a per-position callstack cache
+ * in App.js deduplicates fetches so flipping between tabs reuses samples.
  */
 
 import {
   computePositionsInRange,
   positionToFraction,
-  buildFlameTree,
-  treeDepth,
-  compactDepth,
-  colorForName,
-  renderFlameRow,
+  posAtFraction,
+  buildPositionFlameTree,
+  renderPositionFlameRow,
+  fitRowHeight,
+  formatPos,
   DEFAULT_ROW_HEIGHT,
   DEFAULT_FONT_SIZE,
   DEFAULT_MIN_BOX_WIDTH,
@@ -24,9 +35,11 @@ const CONCURRENCY = 1;    // dk server is single-threaded — parallel requests 
 const ROW_HEIGHT = DEFAULT_ROW_HEIGHT;
 const FONT_SIZE = DEFAULT_FONT_SIZE;
 const MIN_BOX_WIDTH = DEFAULT_MIN_BOX_WIDTH;
-const BREADCRUMB_HEIGHT = 12;
-const SIGNIFICANT_LEVEL_TOTAL_WIDTH = 240;
-const SIGNIFICANT_LEVEL_MAX_WIDTH = 180;
+const MIN_ROW_HEIGHT = 6;
+// Label overlay thresholds, in viewBox units (FlameGraphView rows are not
+// zoomed, so viewBox == screen-space).
+const MIN_LABEL_WIDTH_PX = 10;
+const FULL_NAME_THRESHOLD_PX = 60;
 
 export default class FlameGraphView {
   constructor(container) {
@@ -37,7 +50,13 @@ export default class FlameGraphView {
     this.onGetTraceBounds = null;    // () => { first, last }
     this.onGetThreads = null;        // () => [{ threadId }]
     this.onGetThreadLifetimes = null; // () => Map<threadId, { start: {major,minor}, end: {major,minor} }>
-    this.onFetchCallstacks = null;   // async ({ positions, threadId }) => [{ frames }]
+    this.onFetchCallstacks = null;   // async ({ positions, threadId, threadRange }) =>
+                                          //   [{ position, frames, fraction }]
+                                          //   positions and threadRange let the
+                                          //   backend cache frames by position
+                                          //   and compute sample fractions in
+                                          //   one place. Safe to call without
+                                          //   threadRange; fractions default 0.
     this.onFetchAllThreadFrames = null; // async (threadId) => [{ frames: [...] }, ...]
                                           // Used in replay mode to read recorded
                                           // callstack fixtures directly without
@@ -152,23 +171,23 @@ export default class FlameGraphView {
           try {
             const containers = await this.onFetchAllThreadFrames(tid) ?? [];
             const valid = containers
-              .map(c => c?.frames)
-              .filter(f => Array.isArray(f) && f.length > 0);
+              .map((c, i) => ({ frames: c?.frames, fraction: containers.length > 0 ? (i + 0.5) / containers.length : 0 }))
+              .filter(s => Array.isArray(s.frames) && s.frames.length > 0);
             validSamples = valid.length;
             positionsCount = valid.length;
             if (valid.length > 0) {
-              tree = this._buildTree(valid);
+              tree = this._buildPositionTree(valid);
             }
           } catch (err) {
             console.error('[FG] TID ' + tid + ' replay fetch error:', err);
           }
         } else if (positions.length > 0) {
           try {
-            const stacks = await this._fetchInBatches(positions, tid, CONCURRENCY);
-            const valid = stacks.filter(s => Array.isArray(s) && s.length > 0);
+            const samples = await this._fetchInBatches(positions, tid, CONCURRENCY, range);
+            const valid = samples.filter(s => Array.isArray(s.frames) && s.frames.length > 0);
             validSamples = valid.length;
             if (valid.length > 0) {
-              tree = this._buildTree(valid);
+              tree = this._buildPositionTree(valid);
             }
           } catch (err) {
             console.error('[FG] TID ' + tid + ' sampling error:', err);
@@ -250,23 +269,23 @@ export default class FlameGraphView {
         try {
           const containers = await this.onFetchAllThreadFrames(tid) ?? [];
           const valid = containers
-            .map(c => c?.frames)
-            .filter(f => Array.isArray(f) && f.length > 0);
+            .map((c, i) => ({ frames: c?.frames, fraction: containers.length > 0 ? (i + 0.5) / containers.length : 0 }))
+            .filter(s => Array.isArray(s.frames) && s.frames.length > 0);
           validSamples = valid.length;
           positionsCount = valid.length;
           if (valid.length > 0) {
-            tree = this._buildTree(valid);
+            tree = this._buildPositionTree(valid);
           }
         } catch (err) {
           console.error('[FG] TID ' + tid + ' resume replay error:', err);
         }
       } else if (positions.length > 0) {
         try {
-          const stacks = await this._fetchInBatches(positions, tid, CONCURRENCY);
-          const valid = stacks.filter(s => Array.isArray(s) && s.length > 0);
+          const samples = await this._fetchInBatches(positions, tid, CONCURRENCY, range);
+          const valid = samples.filter(s => Array.isArray(s.frames) && s.frames.length > 0);
           validSamples = valid.length;
           if (valid.length > 0) {
-            tree = this._buildTree(valid);
+            tree = this._buildPositionTree(valid);
           }
         } catch (err) {
           console.error('[FG] TID ' + tid + ' resume error:', err);
@@ -285,8 +304,13 @@ export default class FlameGraphView {
     this._fetching = false;
   }
 
-  async _fetchInBatches(positions, threadId, concurrency) {
-    const allStacks = new Array(positions.length);
+  /**
+   * Per-position fetch with concurrency=1 to avoid hanging the dk server.
+   * Returns `[{ position, frames, fraction }]` in input order, with `null`
+   * markers for fetch failures (filtered out by callers).
+   */
+  async _fetchInBatches(positions, threadId, concurrency, threadRange) {
+    const allSamples = new Array(positions.length);
     let cursor = 0;
 
     while (cursor < positions.length) {
@@ -297,40 +321,55 @@ export default class FlameGraphView {
           try {
             // Small stagger to avoid hammering the single-threaded dk server
             await new Promise(r => setTimeout(r, idx * 30));
-            const frames = await this._fetchOneCallstack(pos, threadId);
-            allStacks[cursor + idx] = frames;
+            const sample = await this._fetchOneCallstack(pos, threadId, threadRange);
+            allSamples[cursor + idx] = sample;
           } catch {
-            allStacks[cursor + idx] = null;
+            allSamples[cursor + idx] = null;
           }
         })
       );
       cursor += batch.length;
     }
 
-    return allStacks.filter(s => Array.isArray(s) && s.length > 0);
+    return allSamples.filter(s => s != null && Array.isArray(s.frames) && s.frames.length > 0);
   }
 
-  async _fetchOneCallstack(position, threadId) {
-    if (!this.onFetchCallstacks) return [];
+  async _fetchOneCallstack(position, threadId, threadRange) {
+    if (!this.onFetchCallstacks) {
+      return { position, frames: [], fraction: positionToFraction(position, threadRange?.start, threadRange?.end) };
+    }
     try {
-      const result = await this.onFetchCallstacks({ positions: [position], threadId });
+      const result = await this.onFetchCallstacks({ positions: [position], threadId, threadRange });
+      // Backend returns [{ position, frames, fraction }]; older mock callers
+      // may still return plain frames arrays — support both for safety.
       if (Array.isArray(result) && result.length > 0) {
-        const frames = result[0]?.frames ?? [];
-        return frames;
+        const first = result[0];
+        if (first && typeof first === 'object' && 'frames' in first) {
+          return {
+            position: first.position ?? position,
+            frames: Array.isArray(first.frames) ? first.frames : [],
+            fraction: typeof first.fraction === 'number'
+              ? first.fraction
+              : positionToFraction(position, threadRange?.start, threadRange?.end),
+          };
+        }
       }
-      return [];
+      return { position, frames: [], fraction: positionToFraction(position, threadRange?.start, threadRange?.end) };
     } catch (err) {
       console.error('[FG] fetchOneCallstack TID='+threadId+' error:', err);
-      return [];
+      return { position, frames: [], fraction: positionToFraction(position, threadRange?.start, threadRange?.end) };
     }
   }
 
-  _buildTree(allFrames) {
-    return buildFlameTree(allFrames);
-  }
-
-  _convertTree(node) {
-    return node;
+  /**
+   * Build a position-aware flame tree from `{frames, fraction}[]`. The tree
+   * preserves each sample's x-fraction so the renderer can place frames at
+   * the actual trace position they were captured at.
+   */
+  _buildPositionTree(samples) {
+    const frames = samples.map(s => s.frames);
+    const fractions = samples.map(s => Math.max(0, Math.min(1, s.fraction)));
+    return buildPositionFlameTree(frames, fractions);
   }
 
   // ---- Shell --------------------------------------------------------------
@@ -376,69 +415,9 @@ export default class FlameGraphView {
     this._renderPlaceholder('◌', 'Click Refresh to begin sampling.');
   }
 
-  _renderTimelineAxis() {
-    const tb = this._traceBounds;
-    if (!tb?.first?.major || !tb?.last?.major) return null;
-
-    try {
-      const firstMajor = BigInt(tb.first.major);
-      const lastMajor = BigInt(tb.last.major);
-      const span = lastMajor - firstMajor;
-      if (span <= 0n) return null;
-
-      // Determine tick step
-      const numMajors = Number(span) + 1;
-      let tickStep = 1n;
-      if (numMajors > 50) tickStep = 10n;
-      else if (numMajors > 30) tickStep = 5n;
-      else if (numMajors > 20) tickStep = 2n;
-
-      const svg = this._svgNS('svg');
-      svg.setAttribute('class', 'fg-axis-svg');
-      svg.setAttribute('viewBox', '0 0 1200 16');
-      svg.setAttribute('width', '1200');
-      svg.setAttribute('height', '16');
-      svg.setAttribute('preserveAspectRatio', 'none');
-
-      // Base line
-      const line = this._svgNS('line');
-      line.setAttribute('x1', '0');
-      line.setAttribute('x2', '1200');
-      line.setAttribute('y1', '12');
-      line.setAttribute('y2', '12');
-      line.setAttribute('stroke', '#4a6a5a');
-      line.setAttribute('stroke-width', '0.5');
-      svg.appendChild(line);
-
-      // Tick marks at major boundaries
-      for (let m = firstMajor; m <= lastMajor; m += tickStep) {
-        const frac = Number((m - firstMajor) * 10000n / span) / 10000;
-        const x = Math.round(frac * 1200);
-
-        const tick = this._svgNS('line');
-        tick.setAttribute('x1', String(x));
-        tick.setAttribute('x2', String(x));
-        tick.setAttribute('y1', '8');
-        tick.setAttribute('y2', '14');
-        tick.setAttribute('stroke', '#5a9a6a');
-        tick.setAttribute('stroke-width', '0.5');
-        svg.appendChild(tick);
-
-        const label = this._svgNS('text');
-        label.setAttribute('x', String(Math.min(1190, x + 2)));
-        label.setAttribute('y', '7');
-        label.setAttribute('fill', '#7ab890');
-        label.setAttribute('font-size', '7');
-        label.setAttribute('font-family', 'Consolas, monospace');
-        label.textContent = '0x' + m.toString(16).toUpperCase();
-        svg.appendChild(label);
-      }
-
-      return svg;
-    } catch {
-      return null;
-    }
-  }
+  // _renderTimelineAxis was removed — per-thread rows are now position-aware
+  // (built with buildPositionFlameTree + renderPositionFlameRow) so the row
+  // itself shows where in the lifetime each frame lives, no top axis needed.
 
   _renderProgress() {
     const { done, total, currentTid } = this._fetchProgress;
@@ -504,9 +483,9 @@ export default class FlameGraphView {
     if (oldEmpty) oldEmpty.remove();
 
     if (entry.tree) {
-      const { tree, renderedLevels, svgH } =
+      row._fgThreadRange = entry.range ?? null;
+      const { tree, rowHeight, svgH } =
         this._computeRowLayout(entry);
-
       // SVG wrapper — fills remaining space after label, SVG positioned within
       const wrapper = document.createElement('div');
       wrapper.style.flex = '1';
@@ -540,39 +519,29 @@ export default class FlameGraphView {
       lifeBg.setAttribute('stroke-width', '1');
       svg.appendChild(lifeBg);
 
-      this._renderRowFrames(svg, tree, 0, threadWidth, tree.count, svgH, { maxDepth: renderedLevels });
+      renderPositionFlameRow(svg, tree, threadWidth, svgH, {
+        rowHeight,
+        fontSize: FONT_SIZE,
+        minBoxWidth: MIN_BOX_WIDTH,
+        totalCount: tree.count,
+      });
+      // HTML label overlay — wraps the SVG, mirrors its left/width so labels
+      // sit exactly inside each rect. Pattern parallels TimelineFlameView's
+      // ftl-label-overlay.
+      const { overlay, labelByFrame } = this._buildRowLabelOverlay(svg, startFrac, threadPct);
       wrapper.appendChild(svg);
+      wrapper.appendChild(overlay);
       row.appendChild(wrapper);
+      // ResizeObserver keeps label dimensions correct across window resize,
+      // tab activation, and any CSS-driven width change.
+      this._installRowResizeObserver(wrapper, svg, labelByFrame, threadWidth);
+      this._positionRowLabels(svg, labelByFrame, wrapper, threadWidth);
       this._wireRowEvents(row);
     } else {
       const empty = document.createElement('div');
       empty.className = 'fg-thread-empty';
       empty.textContent = 'no callstack data';
       row.appendChild(empty);
-    }
-  }
-
-  _renderAllThreads() {
-    if (this._threadTrees.size === 0) {
-      this._renderPlaceholder('◌', 'No data. Select sample count.');
-      return;
-    }
-
-    this._updateControls();
-    this._placeholderEl.style.display = 'none';
-    this._rowsEl.innerHTML = '';
-
-    // Collect rows in sorted order
-    const rows = [];
-    for (const [tid, entry] of this._threadTrees) {
-      rows.push({ tid, entry });
-    }
-    rows.sort((a, b) => a.tid - b.tid);
-
-    for (const { tid, entry } of rows) {
-      const row = this._renderThreadRow(tid, entry);
-      this._rowsEl.appendChild(row);
-      this._wireRowEvents(row);
     }
   }
 
@@ -587,7 +556,22 @@ export default class FlameGraphView {
         const name = frameEl.dataset.name || '';
         const count = frameEl.dataset.count || '';
         const pct = frameEl.dataset.pct || '';
-        this._tooltipEl.innerHTML = `<strong>${this._esc(name)}</strong><br>${count} samples (${pct}%)`;
+        // Translate startFrac/endFrac (set by renderPositionFlameNode) back
+        // to TTD positions along this thread's lifetime range — gives the
+        // tooltip the same "range: (a:b) → (c:d)" shape as the Timeline tab.
+        let rangeStr = '';
+        const startFrac = Number(frameEl.dataset.startFrac);
+        const endFrac = Number(frameEl.dataset.endFrac);
+        const range = row._fgThreadRange;
+        if (range && Number.isFinite(startFrac) && Number.isFinite(endFrac)) {
+          const startPos = posAtFraction(range, startFrac);
+          const endPos = posAtFraction(range, endFrac);
+          if (startPos && endPos) {
+            rangeStr = `<br>range: ${formatPos(startPos)} → ${formatPos(endPos)}`;
+          }
+        }
+        this._tooltipEl.innerHTML =
+          `<strong>${this._esc(name)}</strong><br>${count} samples (${pct}%)${rangeStr}`;
         this._tooltipEl.style.display = 'block';
 
         // Position near cursor horizontally, centralized vertically
@@ -635,7 +619,7 @@ export default class FlameGraphView {
     });
   }
 
-  _renderThreadRow(tid, entry, expanded) {
+  _renderThreadRow(tid, entry) {
     const tb = this._traceBounds;
     const row = document.createElement('div');
     row.className = 'fg-thread-row';
@@ -666,9 +650,9 @@ export default class FlameGraphView {
 
     // SVG
     if (entry.tree) {
-      const { tree, breadcrumb, renderedLevels, svgH } =
+      row._fgThreadRange = entry.range ?? null;
+      const { tree, rowHeight, svgH } =
         this._computeRowLayout(entry);
-
       // SVG wrapper — fills remaining space after label, SVG positioned within
       const wrapper = document.createElement('div');
       wrapper.style.flex = '1';
@@ -702,11 +686,27 @@ export default class FlameGraphView {
       lifeBg.setAttribute('stroke-width', '1');
       svg.appendChild(lifeBg);
 
-      // Render frames — root bar fills the full threadWidth
-      this._renderRowFrames(svg, tree, 0, threadWidth, tree.count, svgH, { maxDepth: renderedLevels });
+      // Render frames — each frame sits at its sample's fraction of the
+      // thread lifetime, so a function that only ran in the last quarter of
+      // the trace appears in the last quarter of the row (same semantics
+      // as the Timeline tab).
+      renderPositionFlameRow(svg, tree, threadWidth, svgH, {
+        rowHeight,
+        fontSize: FONT_SIZE,
+        minBoxWidth: MIN_BOX_WIDTH,
+        totalCount: tree.count,
+      });
+
+      // HTML label overlay — wraps the SVG, mirrors its left/width so labels
+      // sit exactly inside each rect. Pattern parallels TimelineFlameView's
+      // ftl-label-overlay.
+      const { overlay, labelByFrame } = this._buildRowLabelOverlay(svg, startFrac, threadPct);
 
       wrapper.appendChild(svg);
+      wrapper.appendChild(overlay);
       row.appendChild(wrapper);
+      this._installRowResizeObserver(wrapper, svg, labelByFrame, threadWidth);
+      this._positionRowLabels(svg, labelByFrame, wrapper, threadWidth);
     } else {
       const empty = document.createElement('div');
       empty.className = 'fg-thread-empty';
@@ -717,62 +717,136 @@ export default class FlameGraphView {
     return row;
   }
 
-  _renderRowFrames(svg, node, xOffset, width, totalCount, svgHeight, options = {}) {
-    return renderFlameRow(svg, node, xOffset, width, totalCount, svgHeight, {
-      rowHeight: ROW_HEIGHT,
-      fontSize: FONT_SIZE,
-      minBoxWidth: MIN_BOX_WIDTH,
-      ...options,
-    });
+  /** Walk the tree once to count its deepest level — same walk
+   *  renderPositionFlameRow runs internally. */
+  _treeMaxDepth(node) {
+    if (!node) return 0;
+    let d = 0;
+    const walk = (n, cur) => {
+      if (cur > d) d = cur;
+      for (const c of n.children) walk(c, cur + 1);
+    };
+    walk(node, 0);
+    return d;
   }
 
-  _collectVisibleLevels(node, totalWidth, totalCount, depth = 0, levels = []) {
-    if (!node.children || node.children.length === 0) return levels;
-    for (const child of node.children) {
-      const childWidth = (child.count / totalCount) * totalWidth;
-      if (childWidth < MIN_BOX_WIDTH) continue;
-      const levelIndex = depth;
-      if (!levels[levelIndex]) {
-        levels[levelIndex] = { totalWidth: 0, maxWidth: 0, rectCount: 0 };
-      }
-      levels[levelIndex].totalWidth += childWidth;
-      levels[levelIndex].maxWidth = Math.max(levels[levelIndex].maxWidth, childWidth);
-      levels[levelIndex].rectCount += 1;
-      this._collectVisibleLevels(child, childWidth, child.count, depth + 1, levels);
-    }
-    return levels;
-  }
-
-  _findSignificantLevelStart(levels, widthScale = 1) {
-    const index = levels.findIndex(level => level && (
-      level.totalWidth >= SIGNIFICANT_LEVEL_TOTAL_WIDTH * widthScale ||
-      level.maxWidth >= SIGNIFICANT_LEVEL_MAX_WIDTH * widthScale ||
-      level.rectCount >= 3
-    ));
-    return index >= 0 ? index : 0;
-  }
-
+  /**
+   * Compute row geometry for the position-aware tree:
+   *   - preferred rowHeight (usually ROW_HEIGHT) is used when it fits,
+   *   - fits deep trees into (depth + 1) rows by shrinking each row
+   *     down to MIN_ROW_HEIGHT, so the SVG never overflows vertically.
+   */
   _computeRowLayout(entry) {
     const tree = entry.tree;
-    const rawDepth = Math.max(0, this._treeDepth(tree) - 1);
-    const renderedLevels = Math.max(8, rawDepth > 0 ? rawDepth : 1);
-    const frameHeight = Math.max(ROW_HEIGHT, renderedLevels * ROW_HEIGHT + 2);
-    const svgH = frameHeight;
-
-    return { tree, renderedLevels, svgH, breadcrumb: [] };
+    const depth = this._treeMaxDepth(tree);
+    const targetH = (depth + 1) * ROW_HEIGHT + 2;
+    const rowHeight = fitRowHeight(targetH, depth, ROW_HEIGHT, MIN_ROW_HEIGHT);
+    const svgH = (depth + 1) * rowHeight + 2;
+    return { tree, depth, rowHeight, svgH };
   }
 
-  _treeDepth(node) {
-    return treeDepth(node);
+  // ---- HTML label overlay (parallels TimelineFlameView's ftl-label-overlay)
+
+  /**
+   * Create an overlay div positioned exactly like the SVG sits inside its
+   * wrapper (same left/width/top/height percentages), then populate it with
+   * one <div class="fg-row-label"><span class="fg-row-label-text">…</span></div>
+   * per <g class="fg-frame"> in the SVG. Returns the overlay element plus a
+   * labelByFrame map so the caller can position every label after mount.
+   */
+  _buildRowLabelOverlay(svg, startFrac, threadPct) {
+    const overlay = document.createElement('div');
+    overlay.className = 'fg-thread-label-overlay';
+    overlay.style.position = 'absolute';
+    overlay.style.left = `${startFrac * 100}%`;
+    overlay.style.width = `${threadPct}%`;
+    overlay.style.top = '0';
+    overlay.style.height = '100%';
+    overlay.style.pointerEvents = 'none';
+    overlay.style.overflow = 'hidden';
+
+    const groups = svg.querySelectorAll('g.fg-frame');
+    const labelByFrame = new Map();
+    const fragment = document.createDocumentFragment();
+    for (const g of groups) {
+      const label = document.createElement('div');
+      label.className = 'fg-row-label';
+      const span = document.createElement('span');
+      span.className = 'fg-row-label-text';
+      const name = g.dataset.name ?? '';
+      // Default to the full name; _positionRowLabels swaps it for the
+      // namespace-trimmed version when the rect is too narrow.
+      span.textContent = name;
+      span.title = name;
+      label.appendChild(span);
+      fragment.appendChild(label);
+      labelByFrame.set(g, label);
+    }
+    overlay.appendChild(fragment);
+    return { overlay, labelByFrame };
   }
 
-  /** Count levels that have at least one frame wide enough to render. */
-  _compactDepth(node, totalWidth, totalCount) {
-    return compactDepth(node, totalWidth, totalCount, MIN_BOX_WIDTH);
+  /**
+   * Position each overlay label to sit inside its rect's geometry (in
+   * viewBox units, since FlameGraphView rows are not zoomed). Labels are
+   * hidden below MIN_LABEL_WIDTH_PX and switch to the namespace-tail
+   * (`after!`) below FULL_NAME_THRESHOLD_PX. No-op when the overlay has
+   * no labels (empty tree).
+   *
+   * `xScale` converts viewBox units to CSS pixels (`overlay.clientWidth /
+   * threadWidth`); pass 1 when unknown and the next ResizeObserver tick
+   * will re-apply with the correct scale.
+   *
+   * `wrapper` is the absolutely-positioned parent of both the SVG and the
+   * overlay — its clientWidth is the canonical "screen px per viewBox unit"
+   * reference, so we read it directly to recompute xScale per call.
+   */
+  _positionRowLabels(svg, labelByFrame, wrapper, threadWidth) {
+    if (!svg || labelByFrame.size === 0) return;
+    const xScale = wrapper && threadWidth > 0
+      ? Math.max(0, wrapper.clientWidth / threadWidth)
+      : 1;
+    for (const [g, label] of labelByFrame) {
+      const rect = g.querySelector('rect');
+      if (!rect) continue;
+      const rectX = Number(rect.getAttribute('x')) || 0;
+      const rectY = Number(rect.getAttribute('y')) || 0;
+      const rectW = Number(rect.getAttribute('width')) || 0;
+      const rectH = Number(rect.getAttribute('height')) || 0;
+      // Decide visibility based on the actual on-screen width so very-narrow
+      // rects (small xScale) don't try to render an oversized label.
+      const screenW = rectW * xScale;
+      if (screenW < MIN_LABEL_WIDTH_PX) {
+        if (label.style.display !== 'none') label.style.display = 'none';
+        continue;
+      }
+      if (label.style.display === 'none') label.style.display = '';
+      label.style.left = `${rectX * xScale}px`;
+      label.style.top = `${rectY}px`;
+      label.style.width = `${rectW * xScale}px`;
+      label.style.height = `${rectH}px`;
+      const fullName = g.dataset.name ?? '';
+      const tail = fullName.split('!').pop() || fullName;
+      const span = label.querySelector('.fg-row-label-text');
+      const desired = screenW >= FULL_NAME_THRESHOLD_PX ? fullName : tail;
+      if (span && span.textContent !== desired) span.textContent = desired;
+    }
   }
 
-  _colorForName(name) {
-    return colorForName(name);
+  /**
+   * Attach a ResizeObserver to the row's wrapper so label coordinates stay
+   * correct when the wrapper resizes (window resize, tab activation, label
+   * column width change). The observer is stored on the wrapper element so
+   * it is disposed when the row is torn down.
+   */
+  _installRowResizeObserver(wrapper, svg, labelByFrame, threadWidth) {
+    if (!wrapper || typeof ResizeObserver === 'undefined') return;
+    if (wrapper.__fgResizeObserver) return;
+    const ro = new ResizeObserver(() => {
+      this._positionRowLabels(svg, labelByFrame, wrapper, threadWidth);
+    });
+    ro.observe(wrapper);
+    wrapper.__fgResizeObserver = ro;
   }
 
   _svgNS(tag) {

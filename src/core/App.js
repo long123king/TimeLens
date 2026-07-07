@@ -29,6 +29,7 @@ import StorylineInterceptor from '../api/StorylineInterceptor.js';
 import { MIN_ZOOM_LEVEL, MAX_ZOOM_LEVEL } from '../utils/ZoomController.js';
 import { getPeSectionPermission, getPeSectionSpan, parsePeBigInt } from '../utils/PeSectionUtils.js';
 import { treemap, treemapSquarify, hierarchy } from 'd3-hierarchy';
+import { positionToFraction } from '../utils/FlameGraphRender.js';
 
 const TIMELINE_HEIGHT = 220; // fallback only; actual height from viewport.timelineHeight
 
@@ -90,6 +91,7 @@ export default class App {
     this.positionView = null;
     this.homeView = null;
     this._threadLifetimes = new Map(); // threadId → { start, end }
+    this._callstackCache = new Map();  // `${threadId}:${major}:${minor}` → frames (shared across flame views)
     this._sectionPermissions = [];     // [{start: BigInt, end: BigInt, perm: string}] from PE sections
     this.latestRegisters = null;
 
@@ -194,6 +196,8 @@ export default class App {
     // timeline-seek followed by a thread-select with the same timestamp.
     archive = this._stripSpuriousTimelineSeeks(archive);
     this._storylineArchive = archive;
+    // Replay context invalidates any cached callstack frames.
+    this._clearCallstackCache();
 
     const interceptor = new StorylineInterceptor();
     this.apiClient.setInterceptor(interceptor);
@@ -555,6 +559,7 @@ export default class App {
         this.state.modules = [];
         this.state.threads = [];
         this._threadLifetimes = new Map();
+        this._clearCallstackCache();
         this.state.activeThreadId = null;
         this.state.selectedPeImageBase = '';
         this.state.currentPosition = null;
@@ -999,6 +1004,8 @@ export default class App {
         const response = await this.apiClient.getLifetimeEvents();
         const events = response?.threadLifetimeEvents ?? [];
         this._threadLifetimes = new Map();
+        // Lifetimes changed -> cached frames are now fractionally stale.
+        this._clearCallstackCache();
         for (const ev of events) {
           const tid = ev?.thread?.id;
           if (tid == null) continue;
@@ -1015,6 +1022,7 @@ export default class App {
       } catch {
         this._threadLifetimes = new Map();
       }
+      this._clearCallstackCache();
       this.positionView?.setThreadLifetimes(this._threadLifetimes);
       this.homeView?.setThreadLifetimes(this._threadLifetimes);
     }
@@ -1099,18 +1107,103 @@ export default class App {
       }
     }
 
-    async _fetchCallstacksAtPositions(positions, threadId) {
-      // Fetch call stacks in parallel for multiple positions
-      const results = await Promise.all(
-        positions.map(async (pos) => {
-          try {
-            return await this.dataManager.fetchCallStack(0, threadId, pos);
-          } catch {
-            return null;
-          }
-        })
-      );
-      return results.filter(r => r !== null);
+    /**
+     * Fetch call stacks for a list of positions, returning each result tagged
+     * with the sample's fraction along `threadRange` so callers (flame-graph
+     * views) can build a position-aware tree. A cache keyed by
+     * `${threadId}:${major}:${minor}` deduplicates fetches between views and
+     * across samples cycles, so flipping between Flame Graph and the Timeline
+     * tab does not double-fetch the same positions.
+     *
+     * Returns: `[{ position, frames, fraction }]` preserving input order.
+     */
+    async _getCallstacksAtPositions({ positions, threadId, threadRange }) {
+      if (!Array.isArray(positions) || positions.length === 0) return [];
+      const cacheKey = (tid, pos) => `${tid}:${pos?.major ?? ''}:${pos?.minor ?? 0}`;
+
+      // 1) Read cache first.
+      const out = new Array(positions.length);
+      const missing = [];
+      const missingIdx = [];
+      for (let i = 0; i < positions.length; i++) {
+        const pos = positions[i];
+        const hit = this._callstackCache.get(cacheKey(threadId, pos));
+        if (hit) {
+          out[i] = { position: pos, frames: hit, fraction: positionToFraction(pos, threadRange?.start, threadRange?.end) };
+        } else if (missingIdx.length < 32) {
+          // bounded concurrency for misses — the dk server is single-threaded
+          missing.push(pos);
+          missingIdx.push(i);
+        } else {
+          // overflow slot — will be fetched in next batch
+          missing.push(pos);
+          missingIdx.push(i);
+        }
+      }
+
+      // 2) Fetch misses in two stages: 32 at a time (matches dk server limit),
+      //    small stagger per request to avoid hammering.
+      const BATCH = 8;
+      let cursor = 0;
+      while (cursor < missing.length) {
+        const batch = missing.slice(cursor, cursor + BATCH);
+        const batchIdxs = missingIdx.slice(cursor, cursor + BATCH);
+        const results = await Promise.all(
+          batch.map(async (pos, idx) => {
+            try {
+              await new Promise(r => setTimeout(r, idx * 40));
+              const data = await this.dataManager.fetchCallStack(0, threadId, pos);
+              return { ok: true, pos, data };
+            } catch {
+              return { ok: false, pos, data: null };
+            }
+          })
+        );
+        for (const r of results) {
+          const slot = batchIdxs[results.indexOf(r)];
+          const frames = Array.isArray(r?.data?.frames) ? r.data.frames : [];
+          if (r.ok) this._callstackCache.set(cacheKey(threadId, r.pos), frames);
+          out[slot] = {
+            position: r.pos,
+            frames,
+            fraction: positionToFraction(r.pos, threadRange?.start, threadRange?.end),
+          };
+        }
+        cursor += batch.length;
+      }
+
+      // 3) Drop nulls (failed fetches) and report valid samples.
+      return out.filter(x => x && x.position);
+    }
+
+    /**
+     * Cache-aware single-position fetch. Used by views that already know the
+     * thread range (every caller should); falls back to `dataManager.fetchCallStack`
+     * on miss.
+     */
+    async _fetchOneCallstack({ position, threadId, threadRange }) {
+      const cacheKey = `${threadId}:${position?.major ?? ''}:${position?.minor ?? 0}`;
+      const hit = this._callstackCache.get(cacheKey);
+      if (hit) {
+        return {
+          position,
+          frames: hit,
+          fraction: positionToFraction(position, threadRange?.start, threadRange?.end),
+        };
+      }
+      try {
+        const data = await this.dataManager.fetchCallStack(0, threadId, position);
+        const frames = Array.isArray(data?.frames) ? data.frames : [];
+        this._callstackCache.set(cacheKey, frames);
+        return { position, frames, fraction: positionToFraction(position, threadRange?.start, threadRange?.end) };
+      } catch {
+        return { position, frames: [], fraction: positionToFraction(position, threadRange?.start, threadRange?.end) };
+      }
+    }
+
+    /** Drop every cached callstack — call on disconnect, replay reload, trace reload. */
+    _clearCallstackCache() {
+      this._callstackCache = new Map();
     }
 
     async _requestServerStop() {
@@ -1290,8 +1383,8 @@ export default class App {
           this.positionView?.setThreadLifetimes(this._threadLifetimes);
       this.homeView?.setThreadLifetimes(this._threadLifetimes);
       this.flamegraphView.onGetActiveThreadId = () => this.state.activeThreadId;
-      this.flamegraphView.onFetchCallstacks = async ({ positions, threadId }) =>
-        this._fetchCallstacksAtPositions(positions, threadId);
+      this.flamegraphView.onFetchCallstacks = async ({ positions, threadId, threadRange }) =>
+        this._getCallstacksAtPositions({ positions, threadId, threadRange });
       this.flamegraphView.onClickFrame = (start, end, mode) => {
         this._recordUserAction('flamegraph',
           { start, end, mode },
@@ -1311,8 +1404,8 @@ export default class App {
       this.timelineFlameView.onGetThreads = () => this.state.threads;
       this.timelineFlameView.onGetThreadLifetimes = () => this._threadLifetimes;
       this.timelineFlameView.onGetActiveThreadId = () => this.state.activeThreadId;
-      this.timelineFlameView.onFetchCallstacks = async ({ positions, threadId }) =>
-        this._fetchCallstacksAtPositions(positions, threadId);
+      this.timelineFlameView.onFetchCallstacks = async ({ positions, threadId, threadRange }) =>
+        this._getCallstacksAtPositions({ positions, threadId, threadRange });
       this.timelineFlameView.onClickFrame = (start, end, mode) => {
         this._recordUserAction('flame-timeline',
           { threadId: this.state.activeThreadId, start, end, mode },
