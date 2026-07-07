@@ -11,6 +11,9 @@ export const STEP_TYPES = [
   'command',
   'mem-access',
   'flamegraph',
+  'flame-timeline',
+  'flame-timeline-zoom',
+  'flame-timeline-refine',
   'auto',
 ];
 

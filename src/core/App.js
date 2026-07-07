@@ -18,6 +18,7 @@ import PeView from '../components/PeView.js';
 import StringsView from '../components/StringsView.js';
 import MemAccessView from '../components/MemAccessView.js';
 import FlameGraphView from '../components/FlameGraphView.js';
+import TimelineFlameView from '../components/TimelineFlame.js';
 import QueueView from '../components/QueueView.js';
 import PositionView from '../components/PositionView.js';
 import HomeView from '../components/HomeView.js';
@@ -83,6 +84,7 @@ export default class App {
     this.stringsView = null;
     this.memaccessView = null;
     this.flamegraphView = null;
+    this.timelineFlameView = null;
     this.queueView = null;
     this.replayBar = null;
     this.positionView = null;
@@ -269,6 +271,9 @@ export default class App {
       'command': (a) => { this._replayCommand(a); },
       'mem-access': (a) => { this._replayMemAccess(a); },
       'flamegraph': (a) => { this._replayFlamegraph(a); },
+      'flame-timeline': (a) => { this._replayFlameTimeline(a); },
+      'flame-timeline-zoom': (a) => { this._replayFlameTimelineZoom(a); },
+      'flame-timeline-refine': (a) => { this._replayFlameTimelineRefine(a); },
       'auto': (a) => { /* no UI side-effect for 'auto' steps */ },
     });
 
@@ -284,6 +289,19 @@ export default class App {
     });
 
     interceptor.loadArchive(archive);
+
+    // Both flame-graph views decide between replay and live fetch by checking
+    // truthiness of `onFetchAllThreadFrames`. They were wired to `null` in
+    // live mode at init time; rewire them now so drag-and-drop archive loads
+    // route to the replay fast path.
+    if (this.flamegraphView) {
+      this.flamegraphView.onFetchAllThreadFrames =
+        async (threadId) => this._getRecordedCallstackFramesForThread(threadId);
+    }
+    if (this.timelineFlameView) {
+      this.timelineFlameView.onFetchAllThreadFrames =
+        async (threadId) => this._getRecordedCallstackFramesForThread(threadId);
+    }
 
     this.replayBar?.show();
     refreshReplayBar();
@@ -378,6 +396,44 @@ export default class App {
     // tab to memaccess, which is the wrong destination for a flamegraph
     // step (mem-access is its own separate step in the archive).
     this.setActiveTab('flamegraph');
+  }
+
+  _replayFlameTimeline(action) {
+    // Switch to the new single-thread Timeline Flame tab. We do not refire
+    // onClickFrame — that would navigate to memaccess, which is recorded
+    // as its own separate step in the archive.
+    this.setActiveTab('flame-timeline');
+    if (this.timelineFlameView && action?.threadId != null) {
+      this.timelineFlameView.setActiveThreadId(action.threadId);
+    }
+  }
+
+  _replayFlameTimelineZoom(action) {
+    this.setActiveTab('flame-timeline');
+    if (!this.timelineFlameView) return;
+    if (action?.threadId != null) {
+      this.timelineFlameView.setActiveThreadId(action.threadId);
+    }
+    this.timelineFlameView.applyReplayView({
+      threadId: action?.threadId,
+      viewStart: action?.viewStart ?? null,
+      viewEnd: action?.viewEnd ?? null,
+      samples: null,
+    });
+  }
+
+  _replayFlameTimelineRefine(action) {
+    this.setActiveTab('flame-timeline');
+    if (!this.timelineFlameView) return;
+    if (action?.threadId != null) {
+      this.timelineFlameView.setActiveThreadId(action.threadId);
+    }
+    this.timelineFlameView.applyReplayView({
+      threadId: action?.threadId,
+      viewStart: action?.viewStart ?? null,
+      viewEnd: action?.viewEnd ?? null,
+      samples: action?.samples ?? null,
+    });
   }
 
   /**
@@ -486,6 +542,7 @@ export default class App {
         this.stringsView?.setDisconnected();
         this.memaccessView?.setDisconnected();
         this.flamegraphView?.setDisconnected();
+        this.timelineFlameView?.setDisconnected();
         this.queueView?.setDisconnected();
         this.replayBar?.hide();
         this.positionView?.setDisconnected();
@@ -913,6 +970,7 @@ export default class App {
         }
         this.positionView?.setThreads(threads);
         this.homeView?.setThreads(threads, this.state.activeThreadId);
+        this.timelineFlameView?.onThreadsChanged?.();
         this._renderTimelineThreadsMeta();
       } catch (err) {
         this.notificationBar.show(`Thread data unavailable: ${err.message}`, 'warning');
@@ -1240,11 +1298,41 @@ export default class App {
           'Flame Graph');
         this._openMemAccessRange(start, end, mode, { record: false });
       };
-      this.flamegraphView.onFetchAllThreadFrames =
-        async (threadId) => this._isReplayMode()
-          ? this._getRecordedCallstackFramesForThread(threadId)
-          : [];
+      this.flamegraphView.onFetchAllThreadFrames = this._isReplayMode()
+        ? async (threadId) => this._getRecordedCallstackFramesForThread(threadId)
+        : null;
       this.flamegraphView.setDisconnected();
+    }
+
+    const timelineFlameContainer = document.getElementById('flame-timeline-workspace');
+    if (timelineFlameContainer) {
+      this.timelineFlameView = new TimelineFlameView(timelineFlameContainer);
+      this.timelineFlameView.onGetTraceBounds = () => this.state.timeBounds;
+      this.timelineFlameView.onGetThreads = () => this.state.threads;
+      this.timelineFlameView.onGetThreadLifetimes = () => this._threadLifetimes;
+      this.timelineFlameView.onGetActiveThreadId = () => this.state.activeThreadId;
+      this.timelineFlameView.onFetchCallstacks = async ({ positions, threadId }) =>
+        this._fetchCallstacksAtPositions(positions, threadId);
+      this.timelineFlameView.onClickFrame = (start, end, mode) => {
+        this._recordUserAction('flame-timeline',
+          { threadId: this.state.activeThreadId, start, end, mode },
+          'Flame Timeline');
+        this._openMemAccessRange(start, end, mode, { record: false });
+      };
+      this.timelineFlameView.onRecordZoom = ({ threadId, level, viewStart, viewEnd }) => {
+        this._recordUserAction('flame-timeline-zoom',
+          { threadId, level, viewStart, viewEnd },
+          `Zoom ${level}×`);
+      };
+      this.timelineFlameView.onRecordRefine = ({ threadId, viewStart, viewEnd, samples }) => {
+        this._recordUserAction('flame-timeline-refine',
+          { threadId, viewStart, viewEnd, samples },
+          `Refine → ${samples} samples`);
+      };
+      this.timelineFlameView.onFetchAllThreadFrames = this._isReplayMode()
+        ? async (threadId) => this._getRecordedCallstackFramesForThread(threadId)
+        : null;
+      this.timelineFlameView.setDisconnected();
     }
 
     const queueContainer = document.getElementById('queue-workspace');
@@ -1348,13 +1436,13 @@ export default class App {
   }
 
   setActiveTab(tabName) {
-    const validTabs = ['home', 'timeline', 'command', 'function', 'page', 'memorylayout', 'environment', 'model', 'pe', 'strings', 'memaccess', 'flamegraph', 'queue', 'position'];
+    const validTabs = ['home', 'timeline', 'command', 'function', 'page', 'memorylayout', 'environment', 'model', 'pe', 'strings', 'memaccess', 'flamegraph', 'flame-timeline', 'queue', 'position'];
     const nextTab = validTabs.includes(tabName) ? (tabName === 'home' ? 'timeline' : tabName) : 'timeline';
     this.state.activeTab = nextTab;
 
     // Cancel in-flight requests when switching away from flamegraph to avoid
     // deadlocking the single-threaded dk server (e.g. callstacks vs mem-access)
-    if (nextTab !== 'flamegraph') {
+    if (nextTab !== 'flamegraph' && nextTab !== 'flame-timeline') {
       this.apiClient.drainQueue();
     }
 
@@ -1379,6 +1467,7 @@ export default class App {
     this.stringsView?.setActive(nextTab === 'strings');
     this.memaccessView?.setActive(nextTab === 'memaccess');
     this.flamegraphView?.setActive(nextTab === 'flamegraph');
+    this.timelineFlameView?.setActive(nextTab === 'flame-timeline');
     this.queueView?.setActive(nextTab === 'queue');
     this.positionView?.setActive(nextTab === 'position');
     this.pageSvgView?.setActive(nextTab === 'page');

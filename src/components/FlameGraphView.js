@@ -6,11 +6,24 @@
  * Caller at bottom, callee at top.
  */
 
+import {
+  computePositionsInRange,
+  positionToFraction,
+  buildFlameTree,
+  treeDepth,
+  compactDepth,
+  colorForName,
+  renderFlameRow,
+  DEFAULT_ROW_HEIGHT,
+  DEFAULT_FONT_SIZE,
+  DEFAULT_MIN_BOX_WIDTH,
+} from '../utils/FlameGraphRender.js';
+
 const DEFAULT_SAMPLE_COUNT = 10;
 const CONCURRENCY = 1;    // dk server is single-threaded — parallel requests can hang
-const ROW_HEIGHT = 14;    // SVG row height per frame
-const FONT_SIZE = 9;
-const MIN_BOX_WIDTH = 1.5;
+const ROW_HEIGHT = DEFAULT_ROW_HEIGHT;
+const FONT_SIZE = DEFAULT_FONT_SIZE;
+const MIN_BOX_WIDTH = DEFAULT_MIN_BOX_WIDTH;
 const BREADCRUMB_HEIGHT = 12;
 const SIGNIFICANT_LEVEL_TOTAL_WIDTH = 240;
 const SIGNIFICANT_LEVEL_MAX_WIDTH = 180;
@@ -69,36 +82,7 @@ export default class FlameGraphView {
   // ---- Position computation -----------------------------------------------
 
   _computePositionsInRange(count, start, end) {
-    if (!start?.major || !end?.major) return [];
-    try {
-      const firstMajor = BigInt(start.major);
-      const lastMajor = BigInt(end.major);
-      const firstMinor = Number(start.minor ?? 0);
-      const lastMinor = Number(end.minor ?? 0);
-      if (lastMajor < firstMajor) return [];
-
-      const span = lastMajor - firstMajor;
-      if (span === 0n && lastMinor <= firstMinor) {
-        // Single point range
-        return [{ major: firstMajor.toString(), minor: firstMinor }];
-      }
-
-      const positions = [];
-      for (let i = 0; i < count; i++) {
-        const t = count === 1 ? 0.5 : i / (count - 1);
-        if (span === 0n) {
-          positions.push({ major: firstMajor.toString(), minor: firstMinor });
-        } else {
-          const scaled = BigInt(Math.round(Number(span) * t * 1000000));
-          const major = firstMajor + (scaled / 1000000n);
-          const minor = firstMinor + Math.round(Number(scaled % 1000000n) / 1000000 * (lastMinor - firstMinor));
-          positions.push({ major: major.toString(), minor: Math.max(0, minor) });
-        }
-      }
-      return positions;
-    } catch {
-      return [];
-    }
+    return computePositionsInRange(count, start, end);
   }
 
   /**
@@ -106,18 +90,7 @@ export default class FlameGraphView {
    * trace bounds. Used for positioning thread lifetime bars on the SVG timeline.
    */
   _positionToFraction(pos, first, last) {
-    if (!pos || !first?.major || !last?.major) return 0;
-    try {
-      const posVal = BigInt(pos.major) * 1000000n + BigInt(pos.minor ?? 0);
-      const firstVal = BigInt(first.major) * 1000000n + BigInt(first.minor ?? 0);
-      const lastVal = BigInt(last.major) * 1000000n + BigInt(last.minor ?? 0);
-      const span = lastVal - firstVal;
-      if (span <= 0n) return 0;
-      const frac = Number((posVal - firstVal) * 10000n / span) / 10000;
-      return Math.max(0, Math.min(1, frac));
-    } catch {
-      return 0;
-    }
+    return positionToFraction(pos, first, last);
   }
 
   // ---- Sampling (all threads) ---------------------------------------------
@@ -353,45 +326,11 @@ export default class FlameGraphView {
   }
 
   _buildTree(allFrames) {
-    const root = { name: 'root', count: 0, children: new Map(), selfCount: 0, minAddr: null, maxAddr: null };
-    root.count = allFrames.length;
-
-    for (const frames of allFrames) {
-      if (!frames || frames.length === 0) continue;
-      const reversed = [...frames].reverse(); // root at bottom
-      let node = root;
-      for (const frame of reversed) {
-        // Strip instruction offset from function name so frames at
-        // different offsets within the same function merge into one node
-        let name = frame.function || frame.instructionOffset || '?';
-        if (typeof name === 'string') {
-          const plusIdx = name.indexOf('+0x');
-          if (plusIdx >= 0) name = name.substring(0, plusIdx);
-        }
-        if (!node.children.has(name)) {
-          node.children.set(name, { name, count: 0, children: new Map(), selfCount: 0, minAddr: null, maxAddr: null });
-        }
-        const child = node.children.get(name);
-        child.count++;
-        if (frame.instructionOffset != null) {
-          const addr = BigInt(frame.instructionOffset);
-          if (child.minAddr == null || addr < BigInt(child.minAddr)) child.minAddr = '0x' + addr.toString(16);
-          if (child.maxAddr == null || addr > BigInt(child.maxAddr)) child.maxAddr = '0x' + addr.toString(16);
-        }
-        node = child;
-      }
-      node.selfCount++;
-    }
-
-    return this._convertTree(root);
+    return buildFlameTree(allFrames);
   }
 
   _convertTree(node) {
-    const children = [...node.children.values()]
-      .map(c => this._convertTree(c))
-      .sort((a, b) => b.count - a.count);
-    const selfCount = node.selfCount ?? node.count - children.reduce((s, c) => s + c.count, 0);
-    return { name: node.name, count: node.count, selfCount, children, minAddr: node.minAddr, maxAddr: node.maxAddr };
+    return node;
   }
 
   // ---- Shell --------------------------------------------------------------
@@ -601,7 +540,7 @@ export default class FlameGraphView {
       lifeBg.setAttribute('stroke-width', '1');
       svg.appendChild(lifeBg);
 
-      this._renderRowFrames(svg, tree, 0, 0, threadWidth, renderedLevels, tree.count, svgH, 0);
+      this._renderRowFrames(svg, tree, 0, threadWidth, tree.count, svgH, { maxDepth: renderedLevels });
       wrapper.appendChild(svg);
       row.appendChild(wrapper);
       this._wireRowEvents(row);
@@ -764,7 +703,7 @@ export default class FlameGraphView {
       svg.appendChild(lifeBg);
 
       // Render frames — root bar fills the full threadWidth
-      this._renderRowFrames(svg, tree, 0, 0, threadWidth, renderedLevels, tree.count, svgH, 0);
+      this._renderRowFrames(svg, tree, 0, threadWidth, tree.count, svgH, { maxDepth: renderedLevels });
 
       wrapper.appendChild(svg);
       row.appendChild(wrapper);
@@ -778,62 +717,13 @@ export default class FlameGraphView {
     return row;
   }
 
-  _renderRowFrames(svg, node, depth, xOffset, width, maxDepth, totalCount, svgHeight, levelOffset = 0) {
-    const adjustedDepth = depth - levelOffset;
-    const y = (maxDepth - adjustedDepth) * ROW_HEIGHT;
-    const pct = totalCount > 0 ? ((node.count / totalCount) * 100).toFixed(1) : '0';
-
-    if (node.name !== 'root' && width >= MIN_BOX_WIDTH && adjustedDepth >= 1 && adjustedDepth <= maxDepth) {
-      const g = this._svgNS('g');
-      g.setAttribute('class', 'fg-frame');
-      g.dataset.name = node.name;
-      g.dataset.count = String(node.count);
-      g.dataset.pct = pct;
-      if (node.minAddr) g.dataset.minAddr = node.minAddr;
-      if (node.maxAddr) g.dataset.maxAddr = node.maxAddr;
-
-      const rect = this._svgNS('rect');
-      rect.setAttribute('x', String(xOffset));
-      rect.setAttribute('y', String(y));
-      rect.setAttribute('width', String(Math.max(0, width - 0.5)));
-      rect.setAttribute('height', String(ROW_HEIGHT - 1));
-      rect.setAttribute('fill', this._colorForName(node.name));
-      rect.setAttribute('stroke', '#1a1a2e');
-      rect.setAttribute('stroke-width', '0.3');
-      svg.appendChild(g);
-      g.appendChild(rect);
-
-      if (width > 30) {
-        const displayName = width > 60 ? node.name : (node.name.split('!').pop() || node.name);
-        const textPadding = 4;
-        const charWidth = 5.5;
-        const maxChars = Math.max(1, Math.floor((width - textPadding) / charWidth));
-        const truncated = displayName.length > maxChars
-          ? displayName.substring(0, maxChars - 1) + '\u2026'
-          : displayName;
-
-        const text = this._svgNS('text');
-        text.setAttribute('x', String(xOffset + 2));
-        text.setAttribute('y', String(y + ROW_HEIGHT / 2 + 3));
-        text.setAttribute('fill', '#fff');
-        text.setAttribute('font-size', String(FONT_SIZE));
-        text.setAttribute('font-family', 'Consolas, monospace');
-        text.textContent = truncated;
-        g.appendChild(text);
-      }
-    }
-
-    // Stop recursing past maxDepth so frames stay within viewBox.
-    // Without this guard, frames at depth > maxDepth get negative Y
-    // coordinates and render outside the visible SVG area.
-    if (node.children && node.children.length > 0 && depth < maxDepth + levelOffset) {
-      let cx = xOffset;
-      for (const child of node.children) {
-        const childWidth = node.count > 0 ? (child.count / node.count) * width : 0;
-        this._renderRowFrames(svg, child, depth + 1, cx, Math.max(0, childWidth), maxDepth, totalCount, svgHeight, levelOffset);
-        cx += childWidth;
-      }
-    }
+  _renderRowFrames(svg, node, xOffset, width, totalCount, svgHeight, options = {}) {
+    return renderFlameRow(svg, node, xOffset, width, totalCount, svgHeight, {
+      rowHeight: ROW_HEIGHT,
+      fontSize: FONT_SIZE,
+      minBoxWidth: MIN_BOX_WIDTH,
+      ...options,
+    });
   }
 
   _collectVisibleLevels(node, totalWidth, totalCount, depth = 0, levels = []) {
@@ -873,32 +763,16 @@ export default class FlameGraphView {
   }
 
   _treeDepth(node) {
-    if (!node.children || node.children.length === 0) return 1;
-    return 1 + Math.max(...node.children.map(c => this._treeDepth(c)));
+    return treeDepth(node);
   }
 
   /** Count levels that have at least one frame wide enough to render. */
   _compactDepth(node, totalWidth, totalCount) {
-    if (!node.children || node.children.length === 0) return 0;
-    let maxChildDepth = 0;
-    for (const child of node.children) {
-      const childWidth = (child.count / totalCount) * totalWidth;
-      if (childWidth < MIN_BOX_WIDTH) continue;
-      maxChildDepth = Math.max(maxChildDepth, 1 + this._compactDepth(child, childWidth, child.count));
-    }
-    return maxChildDepth;
+    return compactDepth(node, totalWidth, totalCount, MIN_BOX_WIDTH);
   }
 
   _colorForName(name) {
-    let hash = 0;
-    for (let i = 0; i < name.length; i++) {
-      hash = name.charCodeAt(i) + ((hash << 5) - hash);
-      hash = hash & hash;
-    }
-    const h = Math.abs(hash) % 360;
-    const s = 50 + (Math.abs(hash) % 30);
-    const l = 30 + (Math.abs(hash >> 8) % 25);
-    return `hsl(${h},${s}%,${l}%)`;
+    return colorForName(name);
   }
 
   _svgNS(tag) {

@@ -40,6 +40,7 @@
     #app[data-active-tab="strings"] #pixi-canvas,
     #app[data-active-tab="memaccess"] #pixi-canvas,
     #app[data-active-tab="flamegraph"] #pixi-canvas,
+    #app[data-active-tab="flame-timeline"] #pixi-canvas,
     #app[data-active-tab="queue"] #pixi-canvas,
     #app[data-active-tab="position"] #pixi-canvas {
       display: none;
@@ -258,6 +259,14 @@
     #app[data-active-tab="position"] #right-dock {
       bottom: auto;
       z-index: 3;
+    }
+
+    /* Timeline Flame tab takes the full viewport — no right dock or
+       timeline modules/threads overlay. */
+    #app[data-active-tab="flame-timeline"] #right-dock,
+    #app[data-active-tab="flame-timeline"] #timeline-modules,
+    #app[data-active-tab="flame-timeline"] #timeline-threads-frame {
+      display: none !important;
     }
 
     #app[data-active-tab="command"] #registers-panel,
@@ -1112,6 +1121,26 @@
         flex-direction: column;
       }
 
+      #flame-timeline-workspace {
+        position: absolute;
+        top: calc(10px + var(--header-height));
+        left: 10px;
+        right: 10px;
+        bottom: 10px;
+        display: none;
+        min-height: 0;
+        border: 2px solid #3d5a4b;
+        border-radius: 6px;
+        background: radial-gradient(circle at top, rgba(20, 38, 28, 0.94), rgba(10, 18, 14, 0.98));
+        box-shadow: inset 0 0 1px rgba(130, 220, 160, 0.08), 0 8px 24px rgba(0, 0, 0, 0.4);
+        overflow: hidden;
+      }
+
+      #app[data-active-tab="flame-timeline"] #flame-timeline-workspace {
+        display: flex;
+        flex-direction: column;
+      }
+
       #queue-workspace {
         position: absolute;
         top: calc(10px + var(--header-height));
@@ -1539,6 +1568,168 @@
       .fg-legend-swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; }
       .fg-frame { cursor: pointer; }
       .fg-frame:hover rect { stroke: #fff; stroke-width: 1; opacity: 0.9; }
+
+      /* --- TimelineFlameView component styles --- */
+      .ftl-root {
+        position: relative;
+        color: #d4e8d8; font-family: 'Consolas', monospace; font-size: 12px;
+        display: flex; flex-direction: column; height: 100%; min-height: 0;
+      }
+      .ftl-toolbar {
+        flex: 0 0 auto;
+        display: flex; align-items: center;
+        gap: 12px;
+        padding: 6px 10px;
+        border-bottom: 1px solid rgba(90, 145, 110, 0.35);
+        background: linear-gradient(180deg, rgba(18, 35, 24, 0.98), rgba(10, 22, 14, 0.96));
+      }
+      .ftl-toolbar-group {
+        display: flex; align-items: center; gap: 6px;
+      }
+      .ftl-toolbar-right {
+        margin-left: auto;
+        display: flex; align-items: center; gap: 6px;
+      }
+      .ftl-toolbar-label {
+        font-size: 11px;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: #7ab890;
+      }
+      .ftl-viewport-group {
+        gap: 8px;
+        padding-left: 8px;
+        border-left: 1px solid rgba(90, 145, 110, 0.25);
+      }
+      .ftl-slider {
+        -webkit-appearance: none; appearance: none;
+        width: 140px; height: 4px;
+        background: rgba(122, 184, 144, 0.25);
+        border-radius: 2px;
+        outline: none;
+        cursor: ew-resize;
+      }
+      .ftl-slider::-webkit-slider-thumb {
+        -webkit-appearance: none; appearance: none;
+        width: 14px; height: 14px;
+        border-radius: 50%;
+        background: linear-gradient(135deg, #6bc888, #4a9a66);
+        border: 1px solid #2d7045;
+        cursor: ew-resize;
+      }
+      .ftl-slider::-moz-range-thumb {
+        width: 14px; height: 14px;
+        border-radius: 50%;
+        background: linear-gradient(135deg, #6bc888, #4a9a66);
+        border: 1px solid #2d7045;
+        cursor: ew-resize;
+      }
+      .ftl-slider-label {
+        font-size: 11px;
+        color: #a8e8c0;
+        font-family: 'Consolas', monospace;
+        min-width: 38px;
+        text-align: right;
+      }
+      .ftl-thread-select {
+        flex: 0 0 auto;
+        border: 1px solid rgba(90, 145, 110, 0.5);
+        border-radius: 6px; background: rgba(20, 45, 28, 0.7);
+        color: #b0e0c0; padding: 4px 8px; font-size: 11px;
+        font-family: inherit; cursor: pointer; outline: none;
+        min-width: 180px; max-width: 320px;
+      }
+      .ftl-thread-select:focus { border-color: #6bc888; }
+      .ftl-thread-select option { background: #142818; color: #b0e0c0; }
+      .ftl-btn {
+        border-radius: 6px; padding: 4px 10px; font-size: 11px;
+        cursor: pointer; font-family: inherit; border: none;
+        min-width: 28px;
+      }
+      .ftl-btn.secondary {
+        border: 1px solid rgba(90, 145, 110, 0.5);
+        background: rgba(20, 45, 28, 0.7); color: #b0e0c0;
+      }
+      .ftl-btn.secondary:hover { background: rgba(35, 70, 45, 0.7); }
+      .ftl-btn.secondary:disabled { opacity: 0.4; cursor: default; }
+
+      .ftl-axis-wrap {
+        flex: 0 0 28px;
+        position: relative;
+        border-bottom: 1px solid rgba(90, 145, 110, 0.35);
+        background: rgba(13, 24, 16, 0.7);
+        overflow: hidden;
+      }
+      .ftl-axis-svg { display: block; width: 100%; height: 100%; }
+      .ftl-axis-viewport {
+        fill: rgba(122, 184, 144, 0.22);
+        stroke: #7ab890;
+        stroke-width: 1;
+        cursor: grab;
+      }
+
+      .ftl-body {
+        flex: 1 1 auto;
+        position: relative;
+        min-height: 0;
+        padding: 0;
+        overflow: hidden;
+      }
+      .ftl-canvas-host {
+        position: absolute;
+        inset: 0;
+        overflow: hidden;
+        background: #0d1810;
+        cursor: grab;
+      }
+      .ftl-canvas-svg { display: block; }
+      .ftl-label-overlay {
+        position: absolute;
+        inset: 0;
+        pointer-events: none;
+        overflow: hidden;
+      }
+      .ftl-label {
+        position: absolute;
+        font-family: Consolas, monospace;
+        font-size: 11px;
+        line-height: 1;
+        color: #fff;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        padding: 0 4px 0 2px;
+        box-sizing: border-box;
+        user-select: none;
+        display: flex;
+        align-items: center;
+      }
+      .ftl-label-text {
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        min-width: 0;
+        flex: 1 1 auto;
+      }
+      .ftl-placeholder {
+        position: absolute;
+        inset: 0;
+        display: flex; align-items: center; justify-content: center;
+        pointer-events: none;
+      }
+      .ftl-empty { text-align: center; color: #5a7a60; }
+      .ftl-empty-icon { font-size: 28px; margin-bottom: 6px; }
+      .ftl-empty-text { font-size: 12px; }
+      .ftl-empty .spinner { display: block; margin: 0 auto 6px; }
+      .ftl-tooltip {
+        position: absolute; pointer-events: none;
+        background: rgba(10, 22, 14, 0.95); color: #d4e8d8;
+        border: 1px solid rgba(110, 180, 130, 0.6);
+        border-radius: 6px; padding: 8px 14px; font-size: 12px;
+        max-width: none; white-space: nowrap; z-index: 10;
+      }
+      .ftl-frame { cursor: pointer; }
+      .ftl-frame:hover rect { stroke: #fff; stroke-width: 1; opacity: 0.9; }
 
       /* --- QueueView component styles --- */
       .q-view-root {
@@ -6132,6 +6323,7 @@
         <button class="workspace-tab" data-tab-target="memorylayout" role="tab" aria-selected="false">📚 Memory Layout</button>
         <button class="workspace-tab" data-tab-target="page" role="tab" aria-selected="false">📄 Page Memory</button>
         <button class="workspace-tab" data-tab-target="flamegraph" role="tab" aria-selected="false">🔥 Flame Graph</button>
+        <button class="workspace-tab" data-tab-target="flame-timeline" role="tab" aria-selected="false">⏳ Timeline</button>
         <button class="workspace-tab" data-tab-target="memaccess" role="tab" aria-selected="false"><span class="tab-icon-bright">👣</span> Mem Access</button>
         <button class="workspace-tab" data-tab-target="position" role="tab" aria-selected="false">📍 Position</button>
         <button class="workspace-tab" data-tab-target="command" role="tab" aria-selected="false">⌨️ Command</button>
@@ -6366,6 +6558,8 @@
       <div id="memaccess-workspace"></div>
 
       <div id="flamegraph-workspace"></div>
+
+      <div id="flame-timeline-workspace"></div>
 
       <div id="queue-workspace"></div>
 
