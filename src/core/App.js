@@ -1563,6 +1563,10 @@ export default class App {
         const innerH = window.innerHeight;
         const offset = Math.max(0, innerH * 0.5 - 18 + 32);
         this.timeline.setThreadsTopOffset(offset);
+        // Full viewport width so thread lanes extend under the right-dock.
+        const fullW = Math.max(this.viewport.width - this.viewport.layout.margin * 2,
+                               this.viewport.visualizationWidth);
+        this.timeline.resize(fullW, this.viewport.timelineHeight);
       }
     }
     if (nextTab === 'memorylayout') {
@@ -2125,7 +2129,12 @@ export default class App {
     this.viewport.resize(this.pixiApp.screen.width, this.pixiApp.screen.height);
 
     if (this.timeline) {
-      this.timeline.resize(this.viewport.visualizationWidth, this.viewport.timelineHeight);
+      // Home tab uses full viewport width (thread lanes extend under right-dock).
+      const tlWidth = this.state.activeTab === 'home'
+        ? Math.max(this.viewport.width - this.viewport.layout.margin * 2,
+                   this.viewport.visualizationWidth)
+        : this.viewport.visualizationWidth;
+      this.timeline.resize(tlWidth, this.viewport.timelineHeight);
     }
 
     if (this.memoryView) {

@@ -1,4 +1,5 @@
 ﻿import { Graphics, Container, Text } from 'pixi.js';
+import { computePositionsInRange } from '../utils/FlameGraphRender.js';
 
 // Lane layout constants
 const LABEL_W       = 140; // left-side label column width
@@ -11,7 +12,9 @@ const LANE_H_THIN   = 10;  // collapsed (thin) lane height
 const LANE_GAP      = 2;   // vertical gap between lanes
 const RIBBON_PAD    = 2;   // vertical padding inside lane for ribbon
 const SECTION_GAP   = 10;  // gap between module and thread sections
-const DEPTH_SAMPLES = 8;   // callstack-depth samples per thread lane (visual complexity sparkline)
+const DEPTH_SAMPLES = 16;  // callstack-depth samples per thread lane (visual complexity sparkline)
+                            // Matches TimelineFlameView.INITIAL_OVERVIEW_SAMPLES so the App-level
+                            // _callstackCache hits 100% of positions when switching to flame-timeline.
 const MAX_DEPTH_BAR = 0.7; // fraction of lane height used by the tallest depth bar
 const DEPTH_BAR_W   = 4;   // pixel width of each depth bar in the sparkline
 
@@ -190,7 +193,7 @@ export default class Timeline {
    * against the dark lane background: filled area, bold top edge, and
    * depth-encoded glow dots (cyan→yellow→white for deeper stacks).
    */
-  _renderDepthBars(thread, laneY, laneH, _color) {
+  _renderDepthBars(thread, laneY, laneH, color) {
     const tid = thread.threadId;
     const data = this._threadDepthSamples.get(tid);
     if (!data || !data.samples || !data.depths) return;
@@ -237,9 +240,6 @@ export default class Timeline {
     if (pts.length < 2) return;
 
     const isActive = tid === this._activeThreadId;
-    const WAVE_FILL   = 0x00d4aa;  // teal — crisp against dark bg
-    const WAVE_STROKE = 0x00ffcc;  // bright cyan
-    const WAVE_GLOW   = 0x00ffff;  // electric cyan underlay
 
     // --- Glow underlay ---
     const gGlow = new Graphics();
@@ -247,7 +247,7 @@ export default class Timeline {
     for (const p of pts) gGlow.lineTo(p.x, p.y);
     gGlow.lineTo(pts[pts.length - 1].x, baseY);
     gGlow.closePath();
-    gGlow.fill({ color: WAVE_GLOW, alpha: isActive ? 0.20 : 0.12 });
+    gGlow.fill({ color, alpha: isActive ? 0.20 : 0.12 });
     this.lanesLayer.addChild(gGlow);
 
     // --- Filled area ---
@@ -256,15 +256,23 @@ export default class Timeline {
     for (const p of pts) gBody.lineTo(p.x, p.y);
     gBody.lineTo(pts[pts.length - 1].x, baseY);
     gBody.closePath();
-    gBody.fill({ color: WAVE_FILL, alpha: isActive ? 0.65 : 0.45 });
+    gBody.fill({ color, alpha: isActive ? 0.55 : 0.40 });
     this.lanesLayer.addChild(gBody);
 
     // --- Top edge stroke ---
     const gLine = new Graphics();
     gLine.moveTo(pts[0].x, pts[0].y);
     for (let i = 1; i < pts.length; i++) gLine.lineTo(pts[i].x, pts[i].y);
-    gLine.stroke({ width: isActive ? 2.5 : 2.0, color: WAVE_STROKE, alpha: isActive ? 1.0 : 0.8 });
+    gLine.stroke({ width: isActive ? 2.5 : 2.0, color, alpha: isActive ? 1.0 : 0.85 });
     this.lanesLayer.addChild(gLine);
+
+    // Hide the lane bg and the lifetime ribbon — the depth waveform (drawn
+    // on top) is now the lane fill. The ribbon spans the full lane width
+    // and would otherwise show through as a colored rectangle.
+    const bg = this.lanesLayer.children.find(c => c.label === `threadLaneBg:${tid}`);
+    if (bg) bg.visible = false;
+    const ribbon = this.lanesLayer.children.find(c => c.label === `threadLaneRibbon:${tid}`);
+    if (ribbon) ribbon.visible = false;
   }
 
   // ---------------------------------------------------------------------------
@@ -733,6 +741,7 @@ export default class Timeline {
     const isActive = thread.threadId === this._activeThreadId;
 
     const bg = new Graphics();
+    bg.label = `threadLaneBg:${thread.threadId}`;
     bg.rect(0, laneY, this.width, laneH);
     bg.fill(0x242a2f);
     bg.rect(0, laneY, this.width, laneH);
@@ -773,7 +782,10 @@ export default class Timeline {
 
     lifetimes.forEach(lt => {
       const ribbon = this._buildRibbon(lt.createPosition, lt.terminatePosition, ribbonY, ribbonH, plotWidth, color);
-      if (ribbon) this.lanesLayer.addChild(ribbon);
+      if (ribbon) {
+        ribbon.label = `threadLaneRibbon:${thread.threadId}`;
+        this.lanesLayer.addChild(ribbon);
+      }
     });
 
     // Label
@@ -839,18 +851,14 @@ export default class Timeline {
       } else { endMajor = this.majorRange.end; }
 
       try {
-        const sm = BigInt(startMajor) * MINOR_PER_MAJOR + BigInt(Math.round(startMinor));
-        const em = BigInt(endMajor)   * MINOR_PER_MAJOR + BigInt(Math.round(endMinor));
-        if (em <= sm || (em - sm) <= 0n) continue;
-        const span = em - sm;
-        const samples = [];
-        for (let j = 0; j < DEPTH_SAMPLES; j++) {
-          const t = j / (DEPTH_SAMPLES - 1);
-          const absPos = sm + (span * BigInt(Math.round(t * 1e6))) / 1_000_000n;
-          const major = absPos / MINOR_PER_MAJOR;
-          const minor = Number(absPos - major * MINOR_PER_MAJOR);
-          samples.push({ major, minor });
-        }
+        // Use the same position math as TimelineFlameView so the App-level
+        // _callstackCache hits 100% when switching to flame-timeline.
+        const samples = computePositionsInRange(
+          DEPTH_SAMPLES,
+          { major: startMajor, minor: startMinor },
+          { major: endMajor, minor: endMinor },
+        ).map(p => ({ major: BigInt(p.major), minor: p.minor }));
+        if (samples.length === 0) continue;
 
         this._depthFetchInFlight.add(tid);
         this.onFetchCallstacks({
@@ -2475,6 +2483,19 @@ export default class Timeline {
     this.initialize();
     this._renderLanes();
     this.renderEvents();
+    // resize() wipes all Pixi graphics but _threadDepthSamples persists.
+    // Re-paint cached depth waveforms so lanes show their depth info again
+    // after a tab switch / window resize. The cascade in _renderLanes skips
+    // cached threads, so this is the only chance to redraw them.
+    for (let i = 0; i < this._threads.length; i++) {
+      const tid = this._threads[i].threadId;
+      if (this._threadDepthSamples.has(tid)) {
+        const laneY = this._threadLaneY(i);
+        const laneH = this._threadLaneHeight(this._threads[i]);
+        const color = THREAD_LANE_COLORS[i % THREAD_LANE_COLORS.length];
+        this._renderDepthBars(this._threads[i], laneY, laneH, color);
+      }
+    }
   }
 
   update() {
