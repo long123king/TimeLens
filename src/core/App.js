@@ -22,6 +22,7 @@ import TimelineFlameView from '../components/TimelineFlame.js';
 import QueueView from '../components/QueueView.js';
 import PositionView from '../components/PositionView.js';
 import HomeView from '../components/HomeView.js';
+import HomeStatsView from '../components/HomeStatsView.js';
 import ReplayBar from '../components/ReplayBar.js';
 import StorylineRecorder from './StorylineRecorder.js';
 import StorylinePlayer from './StorylinePlayer.js';
@@ -61,7 +62,7 @@ export default class App {
       selectedAddress: null,
       memoryData: null,
       events: [],
-      activeTab: 'timeline',
+      activeTab: 'home',
       selectedPeImageBase: '',
     };
 
@@ -90,6 +91,7 @@ export default class App {
     this.replayBar = null;
     this.positionView = null;
     this.homeView = null;
+    this.homeStatsView = null;
     this._threadLifetimes = new Map(); // threadId → { start, end }
     this._callstackCache = new Map();  // `${threadId}:${major}:${minor}` → frames (shared across flame views)
     this._sectionPermissions = [];     // [{start: BigInt, end: BigInt, perm: string}] from PE sections
@@ -238,20 +240,16 @@ export default class App {
       'init': () => {},
       'tab-switch': (a) => { this.setActiveTab(a.tabTarget); },
       'timeline-seek': (a) => {
-        // Switch to the Timeline tab so the user can see the seek
-        // happen. Without this, a timeline-seek recorded while the user
-        // was on another tab (e.g. after a module-click) produces no
-        // visible UI change during replay.
-        this.setActiveTab('timeline');
+        // Replay: update currentTime but do NOT auto-switch the active tab.
+        // Tab switching should only happen via explicit user actions.
         if (a.time != null) this.state.currentTime = a.time;
         this.handleTimeCommit(this.state.currentTime, a.position ?? null);
       },
       'thread-select': (a) => {
-        // Switch to the Timeline tab so the user can see the thread
-        // selection update in the thread lanes.
-        this.setActiveTab('timeline');
+        // Replay: update the active thread state but do NOT auto-switch the
+        // active tab. Tab switching should only happen via explicit user
+        // actions (see _onThreadPicked for explicit thread picks).
         this.state.activeThreadId = a.threadId;
-        this._renderTimelineThreadsMeta();
         this.timeline?.setActiveThreadId(a.threadId);
         this.handleTimeCommit(this.state.currentTime);
       },
@@ -284,11 +282,11 @@ export default class App {
     this._player.setResetHandler(async () => {
       this.state.currentTime = 0;
       this.state.currentPosition = null;
-      this.state.activeTab = 'timeline';
+      this.state.activeTab = 'home';
       this.state.activeThreadId = null;
       this.state.selectedAddress = null;
       this.state.selectedPeImageBase = '';
-      this.setActiveTab('timeline');
+      this.setActiveTab('home');
       refreshReplayBar();
     });
 
@@ -403,17 +401,15 @@ export default class App {
   }
 
   _replayFlameTimeline(action) {
-    // Switch to the new single-thread Timeline Flame tab. We do not refire
-    // onClickFrame — that would navigate to memaccess, which is recorded
-    // as its own separate step in the archive.
-    this.setActiveTab('flame-timeline');
+    // Replay: update the flame-timeline view's active thread but do NOT
+    // auto-switch the active tab. Tab switching should only happen via
+    // explicit thread picks (_onThreadPicked).
     if (this.timelineFlameView && action?.threadId != null) {
       this.timelineFlameView.setActiveThreadId(action.threadId);
     }
   }
 
   _replayFlameTimelineZoom(action) {
-    this.setActiveTab('flame-timeline');
     if (!this.timelineFlameView) return;
     if (action?.threadId != null) {
       this.timelineFlameView.setActiveThreadId(action.threadId);
@@ -427,7 +423,6 @@ export default class App {
   }
 
   _replayFlameTimelineRefine(action) {
-    this.setActiveTab('flame-timeline');
     if (!this.timelineFlameView) return;
     if (action?.threadId != null) {
       this.timelineFlameView.setActiveThreadId(action.threadId);
@@ -438,6 +433,13 @@ export default class App {
       viewEnd: action?.viewEnd ?? null,
       samples: action?.samples ?? null,
     });
+  }
+
+  _onThreadPicked(tid) {
+    // Home tab thread click: route to Flame Timeline for this thread.
+    if (tid == null) return;
+    this.timelineFlameView?.setActiveThreadId(tid);
+    this.setActiveTab('flame-timeline');
   }
 
   /**
@@ -551,6 +553,7 @@ export default class App {
         this.replayBar?.hide();
         this.positionView?.setDisconnected();
         this.homeView?.setDisconnected();
+        this.homeStatsView?.setDisconnected();
         if (this.state.traceInfo !== null) {
           this.notificationBar.show('dk server disconnected', 'warning');
         }
@@ -569,7 +572,6 @@ export default class App {
           this.timeline.setThreads([]);
         }
         this._renderTimelineModules();
-        this._renderTimelineThreadsMeta();
       }
     }
 
@@ -605,7 +607,6 @@ export default class App {
             );
           }
           this.positionView?.setTraceBounds(this.state.timeBounds);
-          this.homeView?.setTraceBounds(this.state.timeBounds);
         }
       } catch (err) {
         // Server is up but trace-info failed — show partial status
@@ -976,27 +977,9 @@ export default class App {
         this.positionView?.setThreads(threads);
         this.homeView?.setThreads(threads, this.state.activeThreadId);
         this.timelineFlameView?.onThreadsChanged?.();
-        this._renderTimelineThreadsMeta();
       } catch (err) {
         this.notificationBar.show(`Thread data unavailable: ${err.message}`, 'warning');
       }
-    }
-
-    _renderTimelineThreadsMeta() {
-      const metaEl = document.getElementById('hm-timeline-threads-meta');
-      if (!metaEl) return;
-      const threads = this.state.threads ?? [];
-      if (!threads.length) {
-        metaEl.textContent = '';
-        return;
-      }
-      const active = threads.find(t => t.threadId === this.state.activeThreadId) ?? threads[0];
-      const sym = active?.procSymbol?.name ? this._esc(active.procSymbol.name).split('!').pop() : null;
-      const tid = active?.threadId != null ? `TID ${active.threadId}` : null;
-      const parts = [`${threads.length} thread${threads.length === 1 ? '' : 's'}`];
-      if (tid) parts.push(tid);
-      if (sym) parts.push(sym);
-      metaEl.textContent = parts.join(' · ');
     }
 
     async _fetchThreadLifetimes() {
@@ -1024,7 +1007,6 @@ export default class App {
       }
       this._clearCallstackCache();
       this.positionView?.setThreadLifetimes(this._threadLifetimes);
-      this.homeView?.setThreadLifetimes(this._threadLifetimes);
     }
 
     async _fetchEnvironment() {
@@ -1238,15 +1220,15 @@ export default class App {
       }
     }
     this.timeline.onThreadSelect = (threadId) => {
-      this.state.activeThreadId = threadId;
-      this._renderTimelineThreadsMeta();
-      this.handleTimeCommit(this.state.currentTime);
-      this._recordUserAction('thread-select',
-        { threadId }, `Thread → ${threadId}`);
+      // Clicking a thread lane now routes to Flame Timeline for that thread
+      // (no more "active thread" concept — threads are list entries only).
+      this._onThreadPicked(threadId);
     };
     this.timeline.onTimeChange = (time) => this.handleTimePreview(time);
     this.timeline.onTimeCommit = (time) => this.handleTimeCommit(time);
     this.timeline.onSyncedEventJump = (event) => this.openFunctionEventFromTimeline(event);
+    this.timeline.onFetchCallstacks = async ({ positions, threadId, threadRange }) =>
+      this._getCallstacksAtPositions({ positions, threadId, threadRange });
 
     // Memory view component
     this.memoryView = new MemoryView(
@@ -1381,7 +1363,6 @@ export default class App {
       this.flamegraphView.onGetThreads = () => this.state.threads;
           this.flamegraphView.onGetThreadLifetimes = () => this._threadLifetimes;
           this.positionView?.setThreadLifetimes(this._threadLifetimes);
-      this.homeView?.setThreadLifetimes(this._threadLifetimes);
       this.flamegraphView.onGetActiveThreadId = () => this.state.activeThreadId;
       this.flamegraphView.onFetchCallstacks = async ({ positions, threadId, threadRange }) =>
         this._getCallstacksAtPositions({ positions, threadId, threadRange });
@@ -1476,7 +1457,14 @@ export default class App {
     if (homeContainer) {
       this.homeView = new HomeView(homeContainer);
       this.homeView.onNavigate = (tab) => this.setActiveTab(tab);
+      this.homeView.onThreadRowClick = (threadId) => this._onThreadPicked(threadId);
       this.homeView.setDisconnected();
+    }
+
+    const homeStatsContainer = document.getElementById('home-stats');
+    if (homeStatsContainer) {
+      this.homeStatsView = new HomeStatsView(homeStatsContainer);
+      this.homeStatsView.setDisconnected();
     }
 
     const pageSvgContainer = document.getElementById('pagesvg-workspace');
@@ -1509,7 +1497,7 @@ export default class App {
     // Disable all tabs except Home until data is loaded
     this._tabsReady = false;
     tabButtons.forEach((button) => {
-      if (button.dataset.tabTarget !== 'timeline') {
+      if (button.dataset.tabTarget !== 'home') {
         button.disabled = true;
       }
       button.addEventListener('click', () => {
@@ -1529,8 +1517,8 @@ export default class App {
   }
 
   setActiveTab(tabName) {
-    const validTabs = ['home', 'timeline', 'command', 'function', 'page', 'memorylayout', 'environment', 'model', 'pe', 'strings', 'memaccess', 'flamegraph', 'flame-timeline', 'queue', 'position'];
-    const nextTab = validTabs.includes(tabName) ? (tabName === 'home' ? 'timeline' : tabName) : 'timeline';
+    const validTabs = ['home', 'command', 'function', 'page', 'memorylayout', 'environment', 'model', 'pe', 'strings', 'memaccess', 'flamegraph', 'flame-timeline', 'queue', 'position'];
+    const nextTab = validTabs.includes(tabName) ? tabName : 'home';
     this.state.activeTab = nextTab;
 
     // Cancel in-flight requests when switching away from flamegraph to avoid
@@ -1552,7 +1540,9 @@ export default class App {
 
     this.commandConsole?.setActive(nextTab === 'command');
     this.functionCallBrowser?.setActive(nextTab === 'function');
-    this.timeline?.setActive(nextTab === 'timeline');
+    this.homeView?.setActive(nextTab === 'home');
+    this.homeStatsView?.setActive(nextTab === 'home');
+    this.timeline?.setActive(nextTab === 'home');
     this.memoryLayoutView?.setActive(nextTab === 'memorylayout');
     this.environmentView?.setActive(nextTab === 'environment');
     this.modelView?.setActive(nextTab === 'model');
@@ -1568,7 +1558,7 @@ export default class App {
     if (nextTab === 'page') {
       this._loadPageSvgView();
     }
-    if (nextTab === 'timeline') {
+    if (nextTab === 'home') {
       if (this.timeline) {
         const innerH = window.innerHeight;
         const offset = Math.max(0, innerH * 0.5 - 18 + 32);
@@ -2022,7 +2012,6 @@ export default class App {
 
     if (Number.isFinite(threadId) && this.timeline?.setActiveThreadId(threadId)) {
       this.state.activeThreadId = threadId;
-      this._renderTimelineThreadsMeta();
     }
 
     if (normalizedTime != null) {
@@ -2034,7 +2023,7 @@ export default class App {
     const syncedEvents = Array.isArray(events) ? events : [];
     this.state.events = syncedEvents;
     this.timeline?.setEvents(syncedEvents);
-    this.setActiveTab('timeline');
+    this.setActiveTab('home');
   }
 
   openFunctionEventFromTimeline(event) {

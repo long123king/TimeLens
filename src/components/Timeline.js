@@ -11,6 +11,9 @@ const LANE_H_THIN   = 10;  // collapsed (thin) lane height
 const LANE_GAP      = 2;   // vertical gap between lanes
 const RIBBON_PAD    = 2;   // vertical padding inside lane for ribbon
 const SECTION_GAP   = 10;  // gap between module and thread sections
+const DEPTH_SAMPLES = 8;   // callstack-depth samples per thread lane (visual complexity sparkline)
+const MAX_DEPTH_BAR = 0.7; // fraction of lane height used by the tallest depth bar
+const DEPTH_BAR_W   = 4;   // pixel width of each depth bar in the sparkline
 
 // Colour palette for module lanes (cycles for >8 modules)
 const LANE_COLORS = [
@@ -73,7 +76,12 @@ export default class Timeline {
 
     this._threads = [];           // sorted by threadId ascending
     this._threadsTopOffset = 0;   // px offset for thread lanes (room for module panel)
+    this._threadDepthSamples = new Map(); // threadId → { samples: [{major,minor}], depths: number[] }
+    this._depthFetchInFlight = new Set(); // threadIds currently being fetched
     this._threadExpanded = {};    // threadId -> boolean
+
+    // Staggered depth enrichment: one thread at a time for visible cascade.
+    this._nextDepthEnrichIndex = 0;
     this._hoveredThreadId = null; // threadId currently being hovered
     this._activeThreadId = null;  // single selected thread id
     this._hoveredSyncedEvent = null; // synced function-call event currently hovered
@@ -175,6 +183,90 @@ export default class Timeline {
     return y;
   }
 
+
+  /**
+   * Render an explicit, high-contrast callstack-depth waveform inside a
+   * thread lane. Uses a distinct bright cyan/teal palette that stands out
+   * against the dark lane background: filled area, bold top edge, and
+   * depth-encoded glow dots (cyan→yellow→white for deeper stacks).
+   */
+  _renderDepthBars(thread, laneY, laneH, _color) {
+    const tid = thread.threadId;
+    const data = this._threadDepthSamples.get(tid);
+    if (!data || !data.samples || !data.depths) return;
+
+    const plotX = this.getPlotX();
+    const plotWidth = this.getPlotWidth();
+    if (!this.majorRange) return;
+
+    const { samples, depths } = data;
+    const n = samples.length;
+    if (n === 0) return;
+
+    let lifetimeStartNorm = null;
+    let lifetimeEndNorm = null;
+    if (samples[0]?.major != null && samples[n - 1]?.major != null) {
+      lifetimeStartNorm = this._worldNormFromPosition(samples[0]);
+      lifetimeEndNorm   = this._worldNormFromPosition(samples[n - 1]);
+    }
+    if (lifetimeStartNorm == null || lifetimeEndNorm == null) return;
+
+    const viewSpan = this._xViewEndNorm - this._xViewStartNorm;
+    if (viewSpan <= 0) return;
+
+    let maxDepth = 1;
+    for (const d of depths) if (d > maxDepth) maxDepth = d;
+
+    // Fill the full lane interior — waveform should be prominent.
+    const baseY = laneY + laneH;
+    const areaH = laneH;
+
+    const pts = [];
+    for (let i = 0; i < n; i++) {
+      const norm = this._worldNormFromPosition(samples[i]);
+      if (norm == null) continue;
+      const vn = (norm - this._xViewStartNorm) / viewSpan;
+      if (vn < 0 || vn > 1) continue;
+      const d = depths[i] ?? 0;
+      pts.push({
+        x: plotX + vn * plotWidth,
+        y: baseY - (d / maxDepth) * areaH,
+        depth: d,
+      });
+    }
+    if (pts.length < 2) return;
+
+    const isActive = tid === this._activeThreadId;
+    const WAVE_FILL   = 0x00d4aa;  // teal — crisp against dark bg
+    const WAVE_STROKE = 0x00ffcc;  // bright cyan
+    const WAVE_GLOW   = 0x00ffff;  // electric cyan underlay
+
+    // --- Glow underlay ---
+    const gGlow = new Graphics();
+    gGlow.moveTo(pts[0].x, baseY);
+    for (const p of pts) gGlow.lineTo(p.x, p.y);
+    gGlow.lineTo(pts[pts.length - 1].x, baseY);
+    gGlow.closePath();
+    gGlow.fill({ color: WAVE_GLOW, alpha: isActive ? 0.20 : 0.12 });
+    this.lanesLayer.addChild(gGlow);
+
+    // --- Filled area ---
+    const gBody = new Graphics();
+    gBody.moveTo(pts[0].x, baseY);
+    for (const p of pts) gBody.lineTo(p.x, p.y);
+    gBody.lineTo(pts[pts.length - 1].x, baseY);
+    gBody.closePath();
+    gBody.fill({ color: WAVE_FILL, alpha: isActive ? 0.65 : 0.45 });
+    this.lanesLayer.addChild(gBody);
+
+    // --- Top edge stroke ---
+    const gLine = new Graphics();
+    gLine.moveTo(pts[0].x, pts[0].y);
+    for (let i = 1; i < pts.length; i++) gLine.lineTo(pts[i].x, pts[i].y);
+    gLine.stroke({ width: isActive ? 2.5 : 2.0, color: WAVE_STROKE, alpha: isActive ? 1.0 : 0.8 });
+    this.lanesLayer.addChild(gLine);
+  }
+
   // ---------------------------------------------------------------------------
   // Initialization
   // ---------------------------------------------------------------------------
@@ -195,7 +287,7 @@ export default class Timeline {
         pointer-events: none;
         display: none;
         z-index: 10000;
-        max-width: 300px;
+        max-width: none;
         white-space: pre;
       `;
       document.body.appendChild(this.tooltipDiv);
@@ -225,7 +317,6 @@ export default class Timeline {
     this.container.addChild(this.lanesLayer);
     this.container.addChild(this.tracksContainer);
     this.createMinimap();
-    this.createScrubber();
     this.createRangeZoomOverlay();
     this.container.addChild(this.axisLayer);
     this.renderXAxis();
@@ -295,13 +386,25 @@ export default class Timeline {
     this._hideTooltip();
     const hasNew = threads.some(t => !(t.threadId in this._threadExpanded));
     this._threads = [...threads].sort((a, b) => (a.threadId ?? 0) - (b.threadId ?? 0));
+    // Drop stale depth samples for threads that no longer exist.
+    const incoming = new Set(this._threads.map(t => t.threadId));
+    for (const tid of Array.from(this._threadDepthSamples.keys())) {
+      if (!incoming.has(tid)) this._threadDepthSamples.delete(tid);
+    }
+    for (const tid of Array.from(this._depthFetchInFlight)) {
+      if (!incoming.has(tid)) this._depthFetchInFlight.delete(tid);
+    }
 
     // Keep exactly one active thread when thread data exists.
+    // Note: we update _activeThreadId silently here — do NOT call
+    // onThreadSelect, because onThreadSelect routes to flame-timeline
+    // tab (via App._onThreadPicked). Tab switching must only happen on
+    // explicit thread picks (e.g. user click on a thread lane or
+    // HomeView thread row), not on data-load.
     if (this._threads.length === 0) {
       this._activeThreadId = null;
     } else if (!this._threads.some(t => t.threadId === this._activeThreadId)) {
       this._activeThreadId = this._threads[0].threadId;
-      this.onThreadSelect?.(this._activeThreadId);
     }
 
     if (hasNew) {
@@ -331,6 +434,7 @@ export default class Timeline {
     this.setTime(this.currentTime);
     this._renderLanes();
     this._bringOverlaysToFront();
+    this._updateThreadDetailPanel();
     if (notify) this.onThreadSelect?.(threadId);
     return true;
   }
@@ -605,83 +709,202 @@ export default class Timeline {
       }
     }
 
+    // --- Thread lanes: render all immediately (fast skeleton) ---
+    // Depth sparklines enrich one-by-one as data arrives (see _sampleNextThreadDepth).
     this._threads.forEach((thread, i) => {
-      const laneY = this._threadLaneY(i);
-      const laneH = this._threadLaneHeight(thread);
-      const color = THREAD_LANE_COLORS[i % THREAD_LANE_COLORS.length];
-      const expanded = true;
-      const isActive = thread.threadId === this._activeThreadId;
-
-      const bg = new Graphics();
-      bg.rect(0, laneY, this.width, laneH);
-      bg.fill(expanded ? 0x242a2f : 0x1d2227);
-      bg.rect(0, laneY, this.width, laneH);
-      bg.stroke({ width: isActive ? 2.5 : 1, color: isActive ? color : 0x2d3a42 });
-      bg.eventMode = 'static';
-      bg.cursor = 'pointer';
-
-      bg.on('pointerdown', (evt) => {
-        if (evt.shiftKey) {
-          evt.stopPropagation();
-          this._startRangeZoomDrag(evt.global.x);
-          return;
-        }
-        evt.stopPropagation();
-        if (isActive) {
-          this.updateTimeFromPosition(evt.global.x);
-          this.emitTimeCommit();
-          return;
-        }
-        this.setActiveThreadId(thread.threadId, { notify: true });
-      });
-
-      bg.on('pointermove', (evt) => {
-        this._hoveredThreadId = thread.threadId;
-        this._showThreadTooltip(thread, evt.global.x, evt.global.y);
-      });
-
-      bg.on('pointerout', () => {
-        this._hoveredThreadId = null;
-        this._hideTooltip();
-      });
-
-      this.lanesLayer.addChild(bg);
-
-      const ribbonH = Math.max(3, laneH - 2 * RIBBON_PAD);
-      const ribbonY = laneY + RIBBON_PAD;
-      const lifetimes = thread.lifetimes?.length > 0
-        ? thread.lifetimes
-        : (thread.createPosition || thread.terminatePosition
-          ? [{ createPosition: thread.createPosition, terminatePosition: thread.terminatePosition }]
-          : []);
-
-      lifetimes.forEach(lt => {
-        const ribbon = this._buildRibbon(lt.createPosition, lt.terminatePosition, ribbonY, ribbonH, plotWidth, color);
-        if (ribbon) this.lanesLayer.addChild(ribbon);
-      });
-
-      const label = new Text({
-        text: `TID ${thread.threadId ?? '?'}${thread.procSymbol?.available ? ` ${thread.procSymbol.name}` : ''}`,
-        style: {
-          fontFamily: 'Consolas, Monaco, monospace',
-          fontSize: expanded ? 11 : 9,
-          fill: isActive ? color : (expanded ? 0xa8d5f7 : 0x708a99),
-        },
-      });
-      label.x = Math.max(this.leftPad, plotX - 8 - label.width);
-      label.y = laneY + (laneH - label.height) / 2;
-      this.lanesLayer.addChild(label);
-
-      // Active thread badge
-      if (isActive) {
-        const badge = new Text({ text: '[A]', style: { fontFamily: 'Consolas, Monaco, monospace', fontSize: 9, fill: color } });
-        badge.x = this.leftPad;
-        badge.y = laneY + (laneH - badge.height) / 2;
-        this.lanesLayer.addChild(badge);
-      }
+      this._renderOneThreadLane(thread, i, plotX, plotWidth);
     });
 
-      this.renderEvents();
+    // Start staggered depth enrichment: first thread, then cascade.
+    this._nextDepthEnrichIndex = 0;
+    this._sampleNextThreadDepth();
+
+    this.renderEvents();
+  }
+
+  /**
+   * Render a single thread lane skeleton (background, ribbon, label, badge).
+   * Depth sparklines are added later via _sampleNextThreadDepth cascade.
+   */
+  _renderOneThreadLane(thread, i, plotX, plotWidth) {
+    const laneY = this._threadLaneY(i);
+    const laneH = this._threadLaneHeight(thread);
+    const color = THREAD_LANE_COLORS[i % THREAD_LANE_COLORS.length];
+    const isActive = thread.threadId === this._activeThreadId;
+
+    const bg = new Graphics();
+    bg.rect(0, laneY, this.width, laneH);
+    bg.fill(0x242a2f);
+    bg.rect(0, laneY, this.width, laneH);
+    bg.stroke({ width: isActive ? 2.5 : 1, color: isActive ? color : 0x2d3a42 });
+    bg.eventMode = 'static';
+    bg.cursor = 'pointer';
+
+    bg.on('pointerdown', (evt) => {
+      if (evt.shiftKey) {
+        evt.stopPropagation();
+        this._startRangeZoomDrag(evt.global.x);
+        return;
+      }
+      evt.stopPropagation();
+      this.onThreadSelect?.(thread.threadId);
+    });
+
+    bg.on('pointermove', (evt) => {
+      this._hoveredThreadId = thread.threadId;
+      this._showThreadTooltip(thread, evt.global.x, evt.global.y);
+    });
+
+    bg.on('pointerout', () => {
+      this._hoveredThreadId = null;
+      this._hideTooltip();
+    });
+
+    this.lanesLayer.addChild(bg);
+
+    // Lifetime ribbons
+    const ribbonH = Math.max(3, laneH - 2 * RIBBON_PAD);
+    const ribbonY = laneY + RIBBON_PAD;
+    const lifetimes = thread.lifetimes?.length > 0
+      ? thread.lifetimes
+      : (thread.createPosition || thread.terminatePosition
+        ? [{ createPosition: thread.createPosition, terminatePosition: thread.terminatePosition }]
+        : []);
+
+    lifetimes.forEach(lt => {
+      const ribbon = this._buildRibbon(lt.createPosition, lt.terminatePosition, ribbonY, ribbonH, plotWidth, color);
+      if (ribbon) this.lanesLayer.addChild(ribbon);
+    });
+
+    // Label
+    const label = new Text({
+      text: `TID ${thread.threadId ?? '?'}${thread.procSymbol?.available ? ` ${thread.procSymbol.name}` : ''}`,
+      style: {
+        fontFamily: 'Consolas, Monaco, monospace',
+        fontSize: 11,
+        fill: isActive ? color : 0xa8d5f7,
+      },
+    });
+    label.x = Math.max(this.leftPad, plotX - 8 - label.width);
+    label.y = laneY + (laneH - label.height) / 2;
+    this.lanesLayer.addChild(label);
+
+    // Active thread badge
+    if (isActive) {
+      const badge = new Text({
+        text: '[A]',
+        style: { fontFamily: 'Consolas, Monaco, monospace', fontSize: 9, fill: color },
+      });
+      badge.x = this.leftPad;
+      badge.y = laneY + (laneH - badge.height) / 2;
+      this.lanesLayer.addChild(badge);
+    }
+  }
+
+  /**
+   * Staggered depth enrichment: sample ONE thread's callstack depths,
+   * then move to the next. This gives a visible cascade effect where
+   * depth sparklines appear thread-by-thread instead of all at once.
+   * Uses rAF to yield between threads so the UI stays responsive.
+   */
+  _sampleNextThreadDepth() {
+    // Find the next unsampled thread.
+    while (this._nextDepthEnrichIndex < this._threads.length) {
+      const thread = this._threads[this._nextDepthEnrichIndex];
+      const tid = thread.threadId;
+      this._nextDepthEnrichIndex++;
+
+      if (tid == null) continue;
+      if (this._threadDepthSamples.has(tid)) continue; // already cached
+
+      // Sample this one thread, then schedule the next.
+      // We use the onFetchCallstacks promise chain to know
+      // when this thread's data arrived so we can move to the next.
+      if (!this.onFetchCallstacks) { this._nextDepthEnrichIndex = this._threads.length; return; }
+      if (!this.majorRange) { this._nextDepthEnrichIndex = this._threads.length; return; }
+
+      const lifetimes = thread.lifetimes?.length > 0
+        ? thread.lifetimes
+        : (thread.createPosition && thread.terminatePosition
+            ? [{ createPosition: thread.createPosition, terminatePosition: thread.terminatePosition }]
+            : []);
+      let startMajor, startMinor = 0, endMajor, endMinor = 0;
+      if (lifetimes[0]?.createPosition?.available) {
+        startMajor = lifetimes[0].createPosition.major;
+        startMinor = lifetimes[0].createPosition.minor ?? 0;
+      } else { startMajor = this.majorRange.start; }
+      if (lifetimes[0]?.terminatePosition?.available) {
+        endMajor = lifetimes[0].terminatePosition.major;
+        endMinor = lifetimes[0].terminatePosition.minor ?? 0;
+      } else { endMajor = this.majorRange.end; }
+
+      try {
+        const sm = BigInt(startMajor) * MINOR_PER_MAJOR + BigInt(Math.round(startMinor));
+        const em = BigInt(endMajor)   * MINOR_PER_MAJOR + BigInt(Math.round(endMinor));
+        if (em <= sm || (em - sm) <= 0n) continue;
+        const span = em - sm;
+        const samples = [];
+        for (let j = 0; j < DEPTH_SAMPLES; j++) {
+          const t = j / (DEPTH_SAMPLES - 1);
+          const absPos = sm + (span * BigInt(Math.round(t * 1e6))) / 1_000_000n;
+          const major = absPos / MINOR_PER_MAJOR;
+          const minor = Number(absPos - major * MINOR_PER_MAJOR);
+          samples.push({ major, minor });
+        }
+
+        this._depthFetchInFlight.add(tid);
+        this.onFetchCallstacks({
+          positions: samples,
+          threadId: tid,
+          threadRange: { start: { major: startMajor, minor: startMinor }, end: { major: endMajor, minor: endMinor } },
+        })
+          .then((results) => {
+            const depthByIndex = new Array(samples.length).fill(0);
+            let deepestFrames = null;
+            let deepestDepth = 0;
+            for (let r = 0; r < results.length; r++) {
+              const result = results[r];
+              if (!result?.position) continue;
+              const rm = BigInt(result.position.major);
+              for (let j = 0; j < samples.length; j++) {
+                if (BigInt(samples[j].major) === rm) {
+                  const len = Array.isArray(result.frames) ? result.frames.length : 0;
+                  depthByIndex[j] = len;
+                  if (len > deepestDepth) { deepestDepth = len; deepestFrames = result.frames; }
+                  break;
+                }
+              }
+            }
+            // Extract module!symbol for top frames (for tooltip display).
+            const topFrames = (deepestFrames || []).slice(0, 5).map(f => {
+              const mod = f?.module || f?.mod || '';
+              const sym = f?.symbol || f?.name || f?.function || '';
+              return sym ? (mod ? `${mod}!${sym}` : sym) : (mod || '?');
+            });
+            this._threadDepthSamples.set(tid, { samples, depths: depthByIndex, topFrames });
+            // Paint depth bars for this thread.
+            const idx = this._threads.findIndex(t => t.threadId === tid);
+            if (idx >= 0) {
+              const laneY = this._threadLaneY(idx);
+              const laneH = this._threadLaneHeight(this._threads[idx]);
+              const color = THREAD_LANE_COLORS[idx % THREAD_LANE_COLORS.length];
+              this._renderDepthBars(this._threads[idx], laneY, laneH, color);
+            }
+          })
+          .catch(() => {
+            this._threadDepthSamples.set(tid, { samples, depths: new Array(samples.length).fill(0), topFrames: [] });
+          })
+          .finally(() => {
+            this._depthFetchInFlight.delete(tid);
+            // Move to next thread in the next frame for visible cascade.
+            requestAnimationFrame(() => this._sampleNextThreadDepth());
+          });
+
+        return; // kicked off async — wait for completion before next
+      } catch { /* bad positions, skip */ }
+    }
+    // All threads sampled (or skipped).
+    this._nextDepthEnrichIndex = this._threads.length;
   }
 
     _normalizeModuleToken(value) {
@@ -888,9 +1111,7 @@ export default class Timeline {
     this.tooltipDiv.appendChild(infoBlock);
     this.tooltipDiv.appendChild(hintBlock);
     this.tooltipDiv.style.display = 'block';
-    this.tooltipDiv.style.left = `${x - 10}px`;
-    this.tooltipDiv.style.top = `${y + 10}px`;
-    this.tooltipDiv.style.transform = 'translateX(-100%)';
+    this._positionTooltip(x, y);
   }
 
   _showThreadTooltip(thread, x, y) {
@@ -902,9 +1123,34 @@ export default class Timeline {
     const symbol = thread.procSymbol?.available ? thread.procSymbol.name : 'unknown';
     const info = `Thread ${thread.threadId ?? '?'}\nStart: ${symbol}\nCreate: ${createMajor}:${createMinor}\nTerminate: ${termMajor}:${termMinor}`;
     const isActive = thread.threadId === this._activeThreadId;
+
+    // Depth summary from cached samples (no new requests).
+    const depthData = this._threadDepthSamples.get(thread.threadId);
+    let depthBlock = null;
+    if (depthData && depthData.depths && depthData.depths.length > 0) {
+      const d = depthData.depths;
+      const maxD = Math.max(...d);
+      const minD = Math.min(...d);
+      const avgD = Math.round(d.reduce((a, b) => a + b, 0) / d.length);
+      // Unicode sparkline: ▁▂▃▄▅▆▇█ (8 levels)
+      const chars = ' ▁▂▃▄▅▆▇█';
+      const bar = d.map(v => chars[Math.min(8, Math.round((v / maxD) * 8))] || '▁').join('');
+      let summary = `Depth: ${minD}–${maxD}  avg ${avgD}\n${bar}`;
+      if (depthData.topFrames && depthData.topFrames.length > 0) {
+        summary += `\n\n${depthData.topFrames.map((f, i) => `${i + 1}. ${f}`).join('\n')}`;
+      }
+      depthBlock = document.createElement('div');
+      depthBlock.style.marginTop = '6px';
+      depthBlock.style.color = '#00ffcc';
+      depthBlock.style.whiteSpace = 'pre';
+      depthBlock.style.fontSize = '11px';
+      depthBlock.style.lineHeight = '1.5';
+      depthBlock.textContent = summary;
+    }
+
     const hint = isActive
-      ? `Active thread\nPos: ${this._getHoverPositionLabel(x)}`
-      : 'Press Spacebar to set active thread';
+      ? `Active thread · Enter to open\nPos: ${this._getHoverPositionLabel(x)}`
+      : '↑↓ Select  ·  Enter/Space to open';
     this.tooltipDiv.textContent = '';
     const infoBlock = document.createElement('div');
     infoBlock.style.whiteSpace = 'pre';
@@ -912,19 +1158,63 @@ export default class Timeline {
     const hintBlock = document.createElement('div');
     hintBlock.style.marginTop = '6px';
     hintBlock.style.color = '#ffd54f';
-    hintBlock.textContent = `Hint: ${hint}`;
+    hintBlock.textContent = hint;
     this.tooltipDiv.appendChild(infoBlock);
+    if (depthBlock) this.tooltipDiv.appendChild(depthBlock);
     this.tooltipDiv.appendChild(hintBlock);
     this.tooltipDiv.style.display = 'block';
-    this.tooltipDiv.style.left = `${x - 10}px`;
-    this.tooltipDiv.style.top = `${y + 10}px`;
-    this.tooltipDiv.style.transform = 'translateX(-100%)';
+    this._positionTooltip(x, y);
   }
 
   _hideTooltip() {
     if (this.tooltipDiv) {
       this.tooltipDiv.style.display = 'none';
     }
+  }
+
+  /**
+   * Place the tooltip near (x, y) (cursor viewport coords) and clamp it inside the
+   * containing workspace rectangle. If the tooltip would overflow on either side
+   * of the workspace, we flip the anchor side and re-clamp. Falls back to viewport
+   * clamping when the workspace element isn't reachable.
+   *
+   * No-op if the tooltip is not currently shown.
+   */
+  _positionTooltip(x, y) {
+    const tt = this.tooltipDiv;
+    if (!tt || tt.style.display === 'none') return;
+    const PAD = 8;
+    // Prefer the workspace DOM element (the natural "canvas" for thread lanes).
+    // Fall back to the viewport if the workspace can't be measured.
+    const ws = document.getElementById('flame-timeline-workspace');
+    let rect = null;
+    if (ws) {
+      const r = ws.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) rect = r;
+    }
+    if (!rect) {
+      rect = { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight };
+    }
+    const tw = tt.offsetWidth;
+    const th = tt.offsetHeight;
+    // Reset transform so left/top are absolute (no translateX(-100%) magic).
+    tt.style.transform = 'none';
+    // Default: anchor tooltip's right edge just left of cursor (matches old behavior).
+    let left = x - 10 - tw;
+    let top = y + 10;
+    // If the default placement overflows the left edge of the workspace, flip
+    // to anchor on the right of the cursor instead.
+    if (left < rect.left + PAD) {
+      left = x + 10;
+    }
+    // Clamp horizontally inside the workspace rect.
+    if (left + tw > rect.right - PAD) left = rect.right - PAD - tw;
+    if (left < rect.left + PAD) left = rect.left + PAD;
+    // Clamp vertically inside the workspace rect.
+    if (top + th > rect.bottom - PAD) top = rect.bottom - PAD - th;
+    if (top < rect.top + PAD) top = rect.top + PAD;
+    tt.style.left = `${left}px`;
+    tt.style.top = `${top}px`;
   }
 
   setActive(active) {
@@ -1135,19 +1425,9 @@ export default class Timeline {
   // ---------------------------------------------------------------------------
 
   setupInteractions() {
-    this.scrubber.eventMode = 'static';
-    this.scrubber.cursor = 'pointer';
-
-    this.scrubber.on('pointerdown', (e) => {
-      if (e.shiftKey) {
-        this._startRangeZoomDrag(e.global.x);
-        return;
-      }
-      this.isDraggingScrubber = true;
-      this.updateTimeFromPosition(e.global.x);
-    });
-    this.scrubber.on('pointerover', () => { this.isScrubberHovered = true;  this.updateScrubberPosition(); });
-    this.scrubber.on('pointerout',  () => { this.isScrubberHovered = false; this.updateScrubberPosition(); });
+    // No-op: scrubber UI was removed (timeline seek capability dropped).
+    void this.scrubber;
+    void this.isDraggingScrubber;
 
     this.container.eventMode = 'static';
     this.container.on('pointermove', (e) => {
@@ -1155,39 +1435,23 @@ export default class Timeline {
       if (this._isRangeZoomDragging) {
         this._updateRangeZoomDrag(e.global.x);
       }
-      if (this.isDraggingScrubber) this.updateTimeFromPosition(e.global.x);
     });
     this.container.on('pointerup',        () => {
       if (this._isRangeZoomDragging) {
         this._finishRangeZoomDrag(true);
-        return;
       }
-      const wasDragging = this.isDraggingScrubber;
-      this.isDraggingScrubber = false;
-      this.updateScrubberPosition();
-      if (wasDragging) this.emitTimeCommit();
     });
     this.container.on('pointerupoutside', () => {
       if (this._isRangeZoomDragging) {
         this._finishRangeZoomDrag(true);
-        return;
       }
-      const wasDragging = this.isDraggingScrubber;
-      this.isDraggingScrubber = false;
-      this.updateScrubberPosition();
-      if (wasDragging) this.emitTimeCommit();
     });
 
     this.background.eventMode = 'static';
-    this.background.cursor = 'pointer';
+    this.background.cursor = 'default';
     this.background.on('pointerdown', (e) => {
       if (e.shiftKey) {
         this._startRangeZoomDrag(e.global.x);
-        return;
-      }
-      if (!this.isDraggingScrubber) {
-        this.updateTimeFromPosition(e.global.x);
-        this.emitTimeCommit();
       }
     });
     this.background.on('pointerout', () => {
@@ -1231,6 +1495,30 @@ export default class Timeline {
       e.preventDefault();
       return;
     }
+
+    // --- Thread lane keyboard navigation (Home tab) ---
+    // ArrowUp/Down: move active thread selection up/down.
+    // Enter/Space: activate selected thread (route to flame-timeline).
+    if (!this._isTypingTarget(e.target) && this._threads.length > 0) {
+      if (e.code === 'ArrowUp' || e.key === 'ArrowUp') {
+        this._moveActiveThread(-1);
+        e.preventDefault();
+        return;
+      }
+      if (e.code === 'ArrowDown' || e.key === 'ArrowDown') {
+        this._moveActiveThread(1);
+        e.preventDefault();
+        return;
+      }
+      if (e.code === 'Enter' || e.key === 'Enter') {
+        if (this._activeThreadId != null) {
+          this.onThreadSelect?.(this._activeThreadId);
+          e.preventDefault();
+          return;
+        }
+      }
+    }
+
     if (e.code !== 'Space' && e.key !== ' ') return;
     if (this._isTypingTarget(e.target)) return;
     if (this._activateHoveredThread()) {
@@ -1327,6 +1615,70 @@ export default class Timeline {
   _activateHoveredThread() {
     if (this._hoveredThreadId == null) return false;
     return this.setActiveThreadId(this._hoveredThreadId, { notify: true });
+  }
+
+  /** Move the active thread selection by `delta` steps (+1 down, -1 up). */
+  _moveActiveThread(delta) {
+    if (this._threads.length === 0) return;
+    let idx = this._threads.findIndex(t => t.threadId === this._activeThreadId);
+    if (idx < 0) idx = 0;
+    const newIdx = Math.max(0, Math.min(this._threads.length - 1, idx + delta));
+    const newTid = this._threads[newIdx].threadId;
+    if (newTid === this._activeThreadId) return;
+    this.setActiveThreadId(newTid);
+  }
+
+  /** Update the right-dock #thread-detail panel with active thread info. */
+  _updateThreadDetailPanel() {
+    const tidEl   = document.getElementById('td-tid');
+    const startEl = document.getElementById('td-start');
+    const depthEl = document.getElementById('td-depth');
+    const modEl   = document.getElementById('td-module');
+    if (!tidEl && !startEl && !depthEl && !modEl) return;
+
+    const thread = this._threads.find(t => t.threadId === this._activeThreadId);
+    if (!thread) {
+      if (tidEl) tidEl.textContent = '—';
+      if (startEl) startEl.textContent = '—';
+      if (depthEl) depthEl.textContent = '—';
+      if (modEl) modEl.textContent = '—';
+      return;
+    }
+
+    if (tidEl) tidEl.textContent = String(thread.threadId ?? '?');
+    if (startEl) {
+      const sym = thread.procSymbol?.available ? thread.procSymbol.name : null;
+      startEl.textContent = sym || '—';
+    }
+
+    // Depth stats from cache (no new fetch).
+    if (depthEl) {
+      const data = this._threadDepthSamples.get(thread.threadId);
+      if (data && data.depths && data.depths.length > 0) {
+        const d = data.depths;
+        const maxD = Math.max(...d);
+        const minD = Math.min(...d);
+        const avgD = Math.round(d.reduce((a, b) => a + b, 0) / d.length);
+        depthEl.textContent = `${minD}–${maxD} (avg ${avgD})`;
+      } else {
+        depthEl.textContent = '…';
+      }
+    }
+
+    // Module from deepest sample's top frame (module!symbol → extract module).
+    if (modEl) {
+      const data = this._threadDepthSamples.get(thread.threadId);
+      if (data?.topFrames?.length > 0) {
+        const first = data.topFrames[0];
+        const bang = first.indexOf('!');
+        modEl.textContent = bang >= 0 ? first.slice(0, bang) : first;
+      } else if (thread.procSymbol?.available) {
+        const bang = thread.procSymbol.name.indexOf('!');
+        modEl.textContent = bang >= 0 ? thread.procSymbol.name.slice(0, bang) : thread.procSymbol.name;
+      } else {
+        modEl.textContent = '—';
+      }
+    }
   }
 
   updateTimeFromPosition(globalX) {
@@ -2134,5 +2486,7 @@ export default class Timeline {
   onTimeCommit = null;
   onThreadSelect = null;
   onSyncedEventJump = null;
+  onFetchCallstacks = null;
+  onGetThreadLifetimes = null;
 }
 

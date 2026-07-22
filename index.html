@@ -55,7 +55,7 @@
       background: #1a1a1a;
     }
 
-    #app[data-active-tab="timeline"] #pixi-canvas {
+    #app[data-active-tab="home"] #pixi-canvas {
       display: block;
       clip-path: inset(calc(50% + 4px) calc(var(--right-dock-width) + 20px) 16px 10px);
     }
@@ -272,6 +272,9 @@
     #app[data-active-tab="command"] #registers-panel,
     #app[data-active-tab="command"] #callstack-panel,
     #app[data-active-tab="command"] #hex-panel,
+    #app[data-active-tab="home"] #registers-panel,
+    #app[data-active-tab="home"] #callstack-panel,
+    #app[data-active-tab="home"] #hex-panel,
     #app[data-active-tab="page"] #right-dock,
     #app[data-active-tab="pagesvg"] #right-dock,
     #app[data-active-tab="memorylayout"] #right-dock,
@@ -285,6 +288,19 @@
     #app[data-active-tab="position"] #right-dock {
       display: none;
     }
+
+    /* Home tab: show Usage Hints (in #home-stats) and Thread Detail */
+    #app[data-active-tab="home"] #home-stats {
+      display: block;
+    }
+    #app[data-active-tab="home"] #thread-detail {
+      display: block;
+    }
+    .hs-hints {
+      margin: 6px 0 0 0; padding-left: 18px;
+      color: #c0d0b0; font-size: 11px; line-height: 1.7;
+    }
+    .hs-hints li { margin-bottom: 4px; }
 
     .dock-panel {
       background: rgba(30, 30, 30, 0.95);
@@ -1163,6 +1179,12 @@
 
       #home-workspace {
         display: none;
+        position: absolute;
+        top: calc(10px + var(--header-height));
+        left: 10px;
+        right: calc(var(--right-dock-width) + 20px);
+        bottom: 16px;
+        overflow: hidden;
       }
 
       #app[data-active-tab="home"] #home-workspace {
@@ -1171,44 +1193,6 @@
       }
 
       /* Timeline modules panel */
-      /* Timeline threads frame panel */
-      #timeline-threads-frame {
-        display: none;
-        position: absolute;
-        top: calc(50% + 4px);
-        left: 10px;
-        right: calc(var(--right-dock-width) + 20px);
-        bottom: 16px;
-        z-index: 2;
-        border: 1px solid #3c3c3c;
-        border-radius: 4px;
-        pointer-events: none;
-      }
-      #app[data-active-tab="timeline"] #timeline-threads-frame {
-        display: block;
-      }
-      .hm-timeline-threads-head {
-        position: absolute;
-        top: 0; left: 0; right: 0;
-        z-index: 3;
-        height: 28px;
-        display: flex; align-items: center; gap: 10px;
-        padding: 0 10px;
-        background: rgba(30, 30, 30, 0.95);
-        border-bottom: 1px solid #3c3c3c;
-        border-radius: 4px 4px 0 0;
-        pointer-events: none;
-      }
-      .hm-timeline-threads-title {
-        font-size: 14px; text-transform: uppercase; letter-spacing: 0.03em;
-        color: #858585;
-      }
-      .hm-timeline-threads-meta {
-        font-size: 11px; color: #858585;
-        font-family: 'Consolas', 'Menlo', monospace;
-        margin-left: auto;
-      }
-
       #timeline-modules {
         display: none;
         position: absolute;
@@ -1223,7 +1207,7 @@
         background: rgba(30, 30, 30, 0.95);
         overflow: hidden;
       }
-      #app[data-active-tab="timeline"] #timeline-modules {
+      #app[data-active-tab="home"] #timeline-modules {
         display: flex;
         flex-direction: column;
       }
@@ -6346,18 +6330,18 @@
   </style>
 </head>
 <body>
-  <div id="app" data-active-tab="timeline">
+  <div id="app" data-active-tab="home">
     <!-- PixiJS canvas will be inserted here -->
     <div id="pixi-canvas"></div>
 
     <!-- UI Overlay -->
     <div id="ui-overlay">
       <div id="workspace-tabs" role="tablist" aria-label="Workspace tabs">
-        <button class="workspace-tab active" data-tab-target="timeline" role="tab" aria-selected="true">🏠 Home</button>
+        <button class="workspace-tab active" data-tab-target="home" role="tab" aria-selected="true">🏠 Home</button>
         <button class="workspace-tab" data-tab-target="memorylayout" role="tab" aria-selected="false">📚 Memory Layout</button>
         <button class="workspace-tab" data-tab-target="page" role="tab" aria-selected="false">📄 Page Memory</button>
         <button class="workspace-tab" data-tab-target="flamegraph" role="tab" aria-selected="false">🔥 Flame Graph</button>
-        <button class="workspace-tab" data-tab-target="flame-timeline" role="tab" aria-selected="false">⏳ Timeline</button>
+        <button class="workspace-tab" data-tab-target="flame-timeline" role="tab" aria-selected="false">⏳ Flame Timeline</button>
         <button class="workspace-tab" data-tab-target="memaccess" role="tab" aria-selected="false"><span class="tab-icon-bright">👣</span> Mem Access</button>
         <button class="workspace-tab" data-tab-target="position" role="tab" aria-selected="false">📍 Position</button>
         <button class="workspace-tab" data-tab-target="command" role="tab" aria-selected="false">⌨️ Command</button>
@@ -6413,6 +6397,18 @@
 
       <!-- Right Dock -->
       <div id="right-dock">
+        <!-- HomeStatsView: static usage hints (Home tab) -->
+        <div id="home-stats" class="dock-panel" style="display:none"></div>
+
+        <!-- Thread Detail (Home tab, updates on arrow-key / click selection) -->
+        <div id="thread-detail" class="dock-panel" style="display:none">
+          <div class="cp-header">Thread</div>
+          <div class="cp-row"><span class="cp-label">TID</span><span id="td-tid" class="cp-value">—</span></div>
+          <div class="cp-row"><span class="cp-label">Start</span><span id="td-start" class="cp-value">—</span></div>
+          <div class="cp-row"><span class="cp-label">Depth</span><span id="td-depth" class="cp-value">—</span></div>
+          <div class="cp-row"><span class="cp-label">Module</span><span id="td-module" class="cp-value">—</span></div>
+        </div>
+
         <!-- Connection Diagnostics Panel -->
         <div id="connection-panel" class="dock-panel">
           <div class="cp-header">Connection</div>
@@ -6486,13 +6482,6 @@
           <span id="hm-timeline-modules-meta" class="hm-timeline-modules-meta"></span>
         </div>
         <div id="hm-timeline-modules-bars" class="hm-module-bars"></div>
-      </div>
-
-      <div id="timeline-threads-frame">
-        <div class="hm-timeline-threads-head">
-          <span class="hm-timeline-threads-title">Threads</span>
-          <span id="hm-timeline-threads-meta" class="hm-timeline-threads-meta"></span>
-        </div>
       </div>
 
       <div id="command-workspace">
@@ -6578,6 +6567,8 @@
       </div>
 
       <div id="pagesvg-workspace"></div>
+
+      <div id="home-workspace"></div>
 
       <div id="memorylayout-workspace"></div>
 
