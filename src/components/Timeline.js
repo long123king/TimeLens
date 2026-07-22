@@ -249,6 +249,7 @@ export default class Timeline {
     gGlow.closePath();
     gGlow.fill({ color, alpha: isActive ? 0.20 : 0.12 });
     this.lanesLayer.addChild(gGlow);
+    this._bringThreadWaveformHitAreaToFront(tid);
 
     // --- Filled area ---
     const gBody = new Graphics();
@@ -265,6 +266,7 @@ export default class Timeline {
     for (let i = 1; i < pts.length; i++) gLine.lineTo(pts[i].x, pts[i].y);
     gLine.stroke({ width: isActive ? 2.5 : 2.0, color, alpha: isActive ? 1.0 : 0.85 });
     this.lanesLayer.addChild(gLine);
+    this._bringThreadWaveformHitAreaToFront(tid);
 
     // Hide the lane bg and the lifetime ribbon — the depth waveform (drawn
     // on top) is now the lane fill. The ribbon spans the full lane width
@@ -273,6 +275,13 @@ export default class Timeline {
     if (bg) bg.visible = false;
     const ribbon = this.lanesLayer.children.find(c => c.label === `threadLaneRibbon:${tid}`);
     if (ribbon) ribbon.visible = false;
+  }
+
+  _bringThreadWaveformHitAreaToFront(threadId) {
+    const hitArea = this.lanesLayer.children.find(
+      c => c.label === `threadWaveformHitArea:${threadId}`,
+    );
+    if (hitArea) this.lanesLayer.addChild(hitArea);
   }
 
   // ---------------------------------------------------------------------------
@@ -800,6 +809,25 @@ export default class Timeline {
     label.x = Math.max(this.leftPad, plotX - 8 - label.width);
     label.y = laneY + (laneH - label.height) / 2;
     this.lanesLayer.addChild(label);
+
+    // Render the sampled depth waveform when data is available. The hit area
+    // is installed after it so it remains the topmost interactive object.
+    this._renderDepthBars(thread, laneY, laneH, color);
+
+    // The depth waveform is the thread's clickable target. Keep it above
+    // the lane background and the rendered waveform so it receives clicks.
+    const waveformHitArea = new Graphics();
+    waveformHitArea.label = `threadWaveformHitArea:${thread.threadId}`;
+    waveformHitArea.rect(plotX, laneY, plotWidth, laneH);
+    waveformHitArea.fill({ color: 0xffffff, alpha: 0.001 });
+    waveformHitArea.eventMode = 'static';
+    waveformHitArea.cursor = 'pointer';
+    waveformHitArea.on('pointerdown', (evt) => {
+      if (evt.shiftKey) return;
+      evt.stopPropagation();
+      this.onThreadSelect?.(thread.threadId);
+    });
+    this.lanesLayer.addChild(waveformHitArea);
 
     // Active thread badge
     if (isActive) {
