@@ -27,6 +27,7 @@ export default class HomeStatsView {
   setDisconnected() {
     if (this._list) this._list.innerHTML = '';
     if (this._empty) this._empty.style.display = 'block';
+    if (this._summary) this._summary.textContent = '💾 0 of 0 served from cache';
   }
 
   destroy() {
@@ -39,10 +40,12 @@ export default class HomeStatsView {
   _buildShell() {
     this._container.classList.add('hs-root');
     this._container.innerHTML = [
+      '<div class="hs-summary" id="hs-summary">💾 0 of 0 served from cache</div>',
       '<div class="hs-list" id="hs-list"></div>',
       '<div class="hs-empty" id="hs-empty">No requests yet</div>',
     ].join('');
 
+    this._summary = this._container.querySelector('#hs-summary');
     this._list = this._container.querySelector('#hs-list');
     this._empty = this._container.querySelector('#hs-empty');
   }
@@ -75,6 +78,7 @@ export default class HomeStatsView {
     for (const entry of history) {
       rows.push({
         kind: entry.status,
+        cached: !!entry.cached,
         label: entry.label,
         path: entry.path,
         startTime: entry.startTime,
@@ -97,6 +101,22 @@ export default class HomeStatsView {
     if (signature === this._lastSig) return;
     this._lastSig = signature;
 
+    // Cache summary: count cache hits vs total in the history window.
+    // The history buffer is capped (200 entries), so this is a moving
+    // window — useful as a sanity check that the cache is firing.
+    let cachedCount = 0;
+    let totalCompleted = 0;
+    for (const row of visible) {
+      if (row.kind === 'active' || row.kind === 'queued') continue;
+      totalCompleted++;
+      if (row.cached) cachedCount++;
+    }
+    if (this._summary) {
+      const pct = totalCompleted > 0 ? Math.round((cachedCount / totalCompleted) * 100) : 0;
+      this._summary.textContent =
+        `💾 ${cachedCount} of ${totalCompleted} served from cache (${pct}%)`;
+    }
+
     this._empty.style.display = visible.length === 0 ? 'block' : 'none';
     if (visible.length === 0) {
       this._list.innerHTML = '';
@@ -118,6 +138,10 @@ export default class HomeStatsView {
       icon = '⋯'; statusCls = 'hs-row-active'; badge = 'busy';
     } else if (row.kind === 'queued') {
       icon = '⌛'; statusCls = 'hs-row-queued'; badge = 'queued';
+    } else if (row.cached) {
+      // Cache hit: same row layout, but mark with a different status class so
+      // CSS can paint the elapsed cell green with "[cache hit]" text.
+      icon = '✓'; statusCls = 'hs-row-cached'; badge = 'cached';
     } else if (row.kind === 'ok') {
       icon = '✓'; statusCls = 'hs-row-ok'; badge = 'ok';
     } else if (row.kind === 'error') {
@@ -164,6 +188,7 @@ export default class HomeStatsView {
       return `${this._ms(ms)}*`;
     }
     if (row.kind === 'queued') return '—';
+    if (row.cached) return '[cache hit]';
     return `${this._ms(row.elapsedMs || 0)}`;
   }
 
