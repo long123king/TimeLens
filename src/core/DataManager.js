@@ -1,84 +1,70 @@
 /**
- * DataManager — delegates all HTTP requests through the shared ApiClient queue.
+ * DataManager — thin wrappers over ApiClient methods that build positional
+ * URLs (callstack, registers, page, memory, events) for caller convenience.
+ *
+ * Caching is now owned by ApiClient: every repeated identical request is
+ * served from its read-through cache and surfaces as "[cache hit]" in the
+ * request log. DataManager itself does not cache — pass-through only.
  */
 export default class DataManager {
   constructor(apiClient) {
     this.apiClient = apiClient;
-    this.cache = new Map();
   }
 
-  _buildPositionQuery(position, time) {
+  // Build positional URL fragments used by the position-aware endpoints.
+  _positionParts(time, threadId, position) {
+    const parts = [];
     if (position?.major != null) {
-      const minor = position?.minor ?? 0;
-      return `major=${encodeURIComponent(position.major)}&minor=${encodeURIComponent(minor)}`;
+      parts.push(`major=${encodeURIComponent(position.major)}`);
+      parts.push(`minor=${encodeURIComponent(position.minor ?? 0)}`);
+    } else if (time != null) {
+      parts.push(`time=${encodeURIComponent(time)}`);
     }
-    return `time=${encodeURIComponent(time)}`;
+    if (threadId != null) {
+      parts.push(`thread_id=${encodeURIComponent(threadId)}`);
+      parts.push(`threadId=${encodeURIComponent(threadId)}`);
+    }
+    return parts;
   }
 
   async fetchMemory(start = '0x0', end = '0xFFFFFFFFFFFFFFFF') {
-    const cacheKey = `memory_${start}_${end}`;
-    if (this.cache.has(cacheKey)) return this.cache.get(cacheKey);
-    const data = await this.apiClient.getMemory({ start, end });
-    this.cache.set(cacheKey, data);
-    return data;
+    return this.apiClient.getMemory({ start, end });
   }
 
   async fetchEvents(startTime = 0, endTime = 10000, type = null) {
-    const cacheKey = `events_${startTime}_${endTime}_${type}`;
-    if (this.cache.has(cacheKey)) return this.cache.get(cacheKey);
-    const data = await this.apiClient.getEvents({ startTime, endTime, type });
-    this.cache.set(cacheKey, data);
-    return data;
+    return this.apiClient.getEvents({ startTime, endTime, type });
   }
 
-  async fetchCallStack(time, threadId = null, position = null) {
-    const positionKey = position?.major != null
-      ? `${position.major}:${position?.minor ?? 0}`
-      : `time:${time}`;
-    const cacheKey = `callstack_${positionKey}_${threadId ?? 'all'}`;
-    if (this.cache.has(cacheKey)) return this.cache.get(cacheKey);
-    const data = await this.apiClient.getCallstack({
+  async fetchCallStack(_time, threadId = null, position = null) {
+    return this.apiClient.getCallstack({
       major: position?.major,
       minor: position?.minor,
       threadId,
     });
-    this.cache.set(cacheKey, data);
-    return data;
   }
 
-  async fetchRegisters(time, threadId = null, position = null) {
-    const positionKey = position?.major != null
-      ? `${position.major}:${position?.minor ?? 0}`
-      : `time:${time}`;
-    const cacheKey = `registers_${positionKey}_${threadId ?? 'all'}`;
-    if (this.cache.has(cacheKey)) return this.cache.get(cacheKey);
-    const data = await this.apiClient.getRegisters({
+  async fetchRegisters(_time, threadId = null, position = null) {
+    return this.apiClient.getRegisters({
       major: position?.major,
       minor: position?.minor,
       threadId,
     });
-    this.cache.set(cacheKey, data);
-    return data;
   }
 
-  async fetchPage(time, threadId = null, position = null, address = null) {
-    const positionKey = position?.major != null
-      ? `${position.major}:${position?.minor ?? 0}`
-      : `time:${time}`;
-    const addressKey = address ? String(address).toLowerCase() : 'rsp';
-    const cacheKey = `page_${positionKey}_${threadId ?? 'all'}_${addressKey}`;
-    if (this.cache.has(cacheKey)) return this.cache.get(cacheKey);
-    const data = await this.apiClient.getPage({
+  async fetchPage(_time, threadId = null, position = null, address = null) {
+    return this.apiClient.getPage({
       major: position?.major,
       minor: position?.minor,
       threadId,
       address,
     });
-    this.cache.set(cacheKey, data);
-    return data;
   }
 
+  /**
+   * Back-compat alias. The cache lives in ApiClient now; clearing it
+   * there invalidates everything including any DataManager-mediated reads.
+   */
   clearCache() {
-    this.cache.clear();
+    this.apiClient?.clearCache?.();
   }
 }

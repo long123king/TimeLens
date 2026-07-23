@@ -6,6 +6,7 @@ import MemoryPageView from '../components/MemoryPageView.js';
 import MemoryPageSvgView from '../components/MemoryPageSvgView.js';
 import Controls from '../components/Controls.js';
 import ApiClient from '../api/ApiClient.js';
+import { getActiveTier } from '../api/PersistentCacheStore.js';
 import ConnectionMonitor from '../api/ConnectionMonitor.js';
 import ConnectionPanel from '../components/ConnectionPanel.js';
 import NotificationBar from '../components/NotificationBar.js';
@@ -106,6 +107,23 @@ export default class App {
 
   async initialize() {
     console.log('Initializing application...');
+
+      // Hydrate the ApiClient cache from IndexedDB before any requests
+      // fire. Without this the first read after reload would be a cache
+      // miss even though the response was already cached last session.
+      try {
+        const tier = getActiveTier();
+        const loaded = await this.apiClient.initPersistence();
+        if (loaded > 0) {
+          console.log(`[App] Hydrated ${loaded} cached responses from ${tier}`);
+        } else {
+          console.log(`[App] Persistent cache: ${tier} (no entries to hydrate)`);
+        }
+      } catch (err) {
+        // Persistence is best-effort — degrade to in-memory cache if IDB
+        // is unavailable (private mode, disabled storage, etc.).
+        console.warn('[App] Persistent cache hydration failed:', err?.message || err);
+      }
 
       // Wire up connection diagnostics UI
       this.connectionPanel = new ConnectionPanel(document.getElementById('connection-panel'));
@@ -453,6 +471,10 @@ export default class App {
       return false;
     }
     this._storylineArchive = archive;
+    // Drop any live-server responses cached before the storyline was loaded
+    // — they'll be replaced by interceptor fixtures, but only on URLs the
+    // replay knows about. Clearing keeps stale live data from leaking in.
+    this.apiClient?.clearCache?.();
     if (this._isReplayMode() && this._initialized) {
       this._initReplayMode().catch((err) => {
         this.notificationBar?.show(`Replay init failed: ${err.message}`, 'error');
@@ -540,38 +562,16 @@ export default class App {
       if (connected) {
         this._fetchTraceInfo(serverData);
       } else {
+        // Transient disconnect — keep UI state, threads, modules, AND cache
+        // intact. The trace-change check in _fetchTraceInfo is what decides
+        // whether cached responses are still valid; wiping here would force
+        // every tab switch to re-hit the network even when the trace file
+        // is unchanged. Only the connection panel reflects the offline
+        // state so the user sees a "Server OFFLINE" badge.
         this.connectionPanel.setDisconnected();
-        this.memoryLayoutView?.setDisconnected();
-        this.environmentView?.setDisconnected();
-        this.modelView?.setDisconnected();
-        this.peView?.setDisconnected();
-        this.stringsView?.setDisconnected();
-        this.memaccessView?.setDisconnected();
-        this.flamegraphView?.setDisconnected();
-        this.timelineFlameView?.setDisconnected();
-        this.queueView?.setDisconnected();
-        this.replayBar?.hide();
-        this.positionView?.setDisconnected();
-        this.homeView?.setDisconnected();
-        this.homeStatsView?.setDisconnected();
         if (this.state.traceInfo !== null) {
           this.notificationBar.show('dk server disconnected', 'warning');
         }
-        this.state.traceInfo = null;
-        this.state.timeBounds = null;
-        this.state.modules = [];
-        this.state.threads = [];
-        this._threadLifetimes = new Map();
-        this._clearCallstackCache();
-        this.state.activeThreadId = null;
-        this.state.selectedPeImageBase = '';
-        this.state.currentPosition = null;
-        if (this.timeline) {
-          this.timeline.setMajorRange(null, null, null, null);
-          this.timeline.setThreadsTopOffset(0);
-          this.timeline.setThreads([]);
-        }
-        this._renderTimelineModules();
       }
     }
 
@@ -586,6 +586,13 @@ export default class App {
       try {
         const response = await this.apiClient.getTraceInfo();
         const trace = response.trace ?? null;
+        // Detect a trace swap (e.g. user reloaded the trace via the dk UI)
+        // and drop cached responses — they belong to the previous trace.
+        const sig = trace?.path ? `${trace.path}|${trace.firstPos?.major}:${trace.firstPos?.minor}|${trace.lastPos?.major}:${trace.lastPos?.minor}` : null;
+        if (sig && sig !== this._lastTraceSignature) {
+          if (this._lastTraceSignature) this.apiClient?.clearCache?.();
+          this._lastTraceSignature = sig;
+        }
         this.state.traceInfo = trace;
         this.connectionPanel.setConnected(serverData?.server, trace);
         // Pass trace info to mem-access view for time range display

@@ -111,6 +111,20 @@ async function loadStorylineFromUrl(url) {
 }
 
 async function init() {
+  // Dev/testing helper: ?no-idb=1 forces the persistence layer into the
+  // localStorage tier by neutering indexedDB before any module loads.
+  // Used to simulate Safari private mode where IDB is unavailable.
+  if (typeof window !== 'undefined' && /(^|[?&])no-idb(=1)?\b/.test(window.location.search)) {
+    try {
+      Object.defineProperty(window, 'indexedDB', {
+        value: undefined, writable: false, configurable: false,
+      });
+      console.log('[main] IDB disabled via ?no-idb=1 — localStorage tier will be used');
+    } catch (e) {
+      console.warn('[main] Could not disable IDB:', e);
+    }
+  }
+
   const loadingEl = document.getElementById('loading');
   loadingEl.classList.add('visible');
 
