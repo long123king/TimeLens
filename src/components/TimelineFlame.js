@@ -35,7 +35,6 @@ import {
   posAtFraction,
   buildPositionFlameTree,
   renderPositionFlameRow,
-  fitRowHeight,
   formatPos,
   DEFAULT_ROW_HEIGHT,
   DEFAULT_FONT_SIZE,
@@ -45,7 +44,6 @@ import {
 const ROW_HEIGHT = 22;
 const FONT_SIZE = 11;
 const MIN_BOX_WIDTH = 2.0;
-const MIN_ROW_HEIGHT = 6;
 const AXIS_HEIGHT = 28;
 
 const TARGET_SAMPLES_PER_VIEWPORT = 24;
@@ -625,7 +623,7 @@ export default class TimelineFlameView {
     const hostWidth = Math.max(1, this._canvasHostEl?.clientWidth ?? 800);
     const hostHeight = Math.max(1, this._canvasHostEl?.clientHeight ?? 480);
     const svgWidth = hostWidth;
-    const svgHeight = hostHeight;
+    let svgHeight = hostHeight;
 
     // Build (frames, fractions) for the entire cache.
     const frames = [];
@@ -648,6 +646,7 @@ export default class TimelineFlameView {
       svg.setAttribute('viewBox', `0 0 ${svgWidth} ${svgHeight}`);
       svg.setAttribute('width', String(svgWidth));
       svg.setAttribute('height', String(svgHeight));
+      if (this._labelOverlay) this._labelOverlay.style.height = '';
       this._clearLabelOverlay();
       this._applyViewBox();
       return;
@@ -665,17 +664,28 @@ export default class TimelineFlameView {
       walk(tree, 0);
       return d;
     })();
-    const rowHeight = fitRowHeight(svgHeight, depth, ROW_HEIGHT, MIN_ROW_HEIGHT);
-    this._rowHeight = rowHeight;
+    // Always render rows at their natural ROW_HEIGHT so font + padding
+    // never overflow. When the tree is deeper than the host can show,
+    // grow the SVG beyond the host height and let the canvas host scroll
+    // vertically; the renderer anchors the root at the bottom, so a
+    // default scroll-to-bottom reveals the root frame (and any frames
+    // above it that fit in the viewport).
+    this._rowHeight = ROW_HEIGHT;
+    const naturalHeight = (depth + 1) * ROW_HEIGHT;
+    if (naturalHeight > hostHeight) svgHeight = naturalHeight;
 
     const svg = this._canvasSvg;
     while (svg.firstChild) svg.removeChild(svg.firstChild);
     svg.setAttribute('viewBox', `0 0 ${svgWidth} ${svgHeight}`);
     svg.setAttribute('width', String(svgWidth));
     svg.setAttribute('height', String(svgHeight));
+    // Sync the label overlay's height to the SVG so labels at the
+    // bottom (root frame) sit at the bottom of the scrollable area and
+    // scroll with the rest when the user pans up/down.
+    if (this._labelOverlay) this._labelOverlay.style.height = `${svgHeight}px`;
 
     renderPositionFlameRow(svg, tree, svgWidth, svgHeight, {
-      rowHeight,
+      rowHeight: this._rowHeight,
       fontSize: FONT_SIZE,
       minBoxWidth: MIN_BOX_WIDTH,
       totalCount: tree.count,
@@ -690,6 +700,12 @@ export default class TimelineFlameView {
     // very first paint already shows the right labels.
     this._lastLabelViewBox = '';
     this._updateLabelsForViewBox();
+    // Default-scroll the canvas to the bottom so the root frame (anchored
+    // at y = svgHeight - rowHeight) is visible on first paint. Without
+    // this the user would have to scroll past a sea of inner frames to
+    // see the top-level caller — same mental model as the old
+    // fitRowHeight-pinned layout.
+    this._scrollToBottom();
   }
 
   /**
@@ -699,15 +715,39 @@ export default class TimelineFlameView {
   _applyViewBox() {
     if (!this._canvasSvg) return;
     const hostWidth = Math.max(1, this._canvasHostEl?.clientWidth ?? 800);
+    const scale = Math.max(VIEWPORT_SCALE_MIN, Math.min(VIEWPORT_SCALE_MAX, this._viewportScale));
+    // Use the SVG's intrinsic height (set in _renderCurrentView to either
+    // hostHeight for shallow trees, or (depth+1)*ROW_HEIGHT for deep ones
+    // that need vertical scrolling). Falling back to hostHeight keeps the
+    // math sane before the first render.
+    const attrH = Number(this._canvasSvg.getAttribute('height'));
     const hostHeight = Math.max(1, this._canvasHostEl?.clientHeight ?? 480);
     const svgWidth = hostWidth;
-    const svgHeight = hostHeight;
-    const scale = Math.max(VIEWPORT_SCALE_MIN, Math.min(VIEWPORT_SCALE_MAX, this._viewportScale));
+    const svgHeight = Number.isFinite(attrH) && attrH > 0 ? attrH : hostHeight;
     const vbW = svgWidth / scale;
     const scrollable = Math.max(0, svgWidth - vbW);
     const vbX = scrollable <= 0 ? 0 : this._clampViewportOffset(this._viewportOffset) * scrollable;
     this._canvasSvg.setAttribute('viewBox', `${vbX} 0 ${vbW} ${svgHeight}`);
+    // Keep the HTML labels in SVG-content pixels vertically. The SVG's
+    // intrinsic height already matches svgHeight; scrolling clips that
+    // content instead of scaling it to the host viewport.
     this._updateLabelsForViewBox();
+  }
+
+  /**
+   * Scroll the canvas host to its bottom edge. Used after every render
+   * when the SVG is taller than the host so the root frame (anchored at
+   * the bottom of the SVG) is visible without manual scrolling. Cheap
+   * enough to run unconditionally — a no-op when the SVG already fits.
+   */
+  _scrollToBottom() {
+    const host = this._canvasHostEl;
+    if (!host) return;
+    // The label overlay sits inside the host with explicit height matching
+    // the SVG. Both scroll together because the overlay is part of the
+    // host's normal content flow (top: 0, no bottom inset). Setting
+    // scrollTop here moves both at once.
+    host.scrollTop = host.scrollHeight;
   }
 
   /**
@@ -766,20 +806,16 @@ export default class TimelineFlameView {
     if (groups.length === 0) return;
 
     const hostWidth = Math.max(1, this._canvasHostEl?.clientWidth ?? 1);
-    const hostHeight = Math.max(1, this._canvasHostEl?.clientHeight ?? 1);
-    // The SVG has preserveAspectRatio="none" and the viewBox y is always
-    // 0..svgHeight while the SVG itself is sized to hostWidth × hostHeight
-    // with svgHeight === hostHeight. The horizontal scale therefore changes
-    // with the viewport slider, but the vertical scale is fixed at 1 — rects
-    // only stretch left/right, never up/down. Use xScale for left/width
-    // and yScale (= 1) for top/height so labels track the rects at any
-    // zoom.
+    // Vertical coordinates stay in the SVG's intrinsic content space. Deep
+    // trees make the SVG taller and are clipped by the scrolling host; they
+    // are not scaled back down to the host height.
     const xScale = hostWidth / vbW;
-    const yScale = hostHeight / Math.max(1, this._canvasSvg.getAttribute('height') || hostHeight);
+    const yScale = 1;
     const rowHeight = this._rowHeight || ROW_HEIGHT;
     const screenRowHeight = rowHeight * yScale;
     const minScreenWidth = 10;
     const fullNameThresholdPx = 60;
+    const visibleLabelsByRow = new Map();
 
     for (const g of groups) {
       const rect = g.querySelector('rect');
@@ -788,21 +824,27 @@ export default class TimelineFlameView {
       const rectX = Number(rect.getAttribute('x')) || 0;
       const rectY = Number(rect.getAttribute('y')) || 0;
       const rectW = Number(rect.getAttribute('width')) || 0;
+      const rectH = Number(rect.getAttribute('height')) || rowHeight;
       const visibleLeft = Math.max(rectX, vbX);
       const visibleRight = Math.min(rectX + rectW, vbX + vbW);
       const visibleWidth = visibleRight - visibleLeft;
       const screenVisibleWidth = visibleWidth * xScale;
-      if (screenVisibleWidth < minScreenWidth) {
+      const rowLabels = visibleLabelsByRow.get(rectY) ?? [];
+      const overlapsVisibleLabel = rowLabels.some(([left, right]) =>
+        visibleLeft < right && visibleRight > left);
+      if (screenVisibleWidth < minScreenWidth || overlapsVisibleLabel) {
         if (label.style.display !== 'none') label.style.display = 'none';
         continue;
       }
+      rowLabels.push([visibleLeft, visibleRight]);
+      visibleLabelsByRow.set(rectY, rowLabels);
       if (label.style.display === 'none') label.style.display = '';
       const screenLeft = (visibleLeft - vbX) * xScale;
       const screenTop = rectY * yScale;
       label.style.left = `${screenLeft}px`;
       label.style.top = `${screenTop}px`;
       label.style.width = `${screenVisibleWidth}px`;
-      label.style.height = `${screenRowHeight}px`;
+      label.style.height = `${Math.max(1, rectH * yScale)}px`;
       const fullName = g.dataset.name ?? '';
       const desiredText = screenVisibleWidth > fullNameThresholdPx
         ? fullName
@@ -1036,10 +1078,59 @@ export default class TimelineFlameView {
       const rangeStr = startPos && endPos
         ? `<br>range: ${formatPos(startPos)} → ${formatPos(endPos)}`
         : '';
+      const hostRect = this._canvasHostEl.getBoundingClientRect();
+      const hostWidth = Math.max(1, this._canvasHostEl.clientWidth);
+      const vb = (this._canvasSvg.getAttribute('viewBox') || '').split(/\s+/).map(Number);
+      const vbX = Number.isFinite(vb[0]) ? vb[0] : 0;
+      const vbW = Number.isFinite(vb[2]) && vb[2] > 0 ? vb[2] : hostWidth;
+      const hoverFrac = Math.max(0, Math.min(1,
+        (vbX + (e.clientX - hostRect.left) * vbW / hostWidth) / hostWidth));
+      const samples = [...this._samplesCache.values()]
+        .filter(item => Array.isArray(item?.frames) && item.frames.length > 0);
+      const frameNameOf = frame => {
+        let frameName = frame?.symbol?.name ?? frame?.name ?? frame?.function ?? frame?.functionName ?? frame?.module ?? 'unknown';
+        if (typeof frameName === 'string') {
+          const plusIdx = frameName.indexOf('+0x');
+          if (plusIdx >= 0) frameName = frameName.substring(0, plusIdx);
+        }
+        return frameName;
+      };
+      // A merged rect may span gaps where this frame was not sampled. Resolve
+      // only among samples that actually contain the hovered frame, otherwise
+      // nearest-X can return an unrelated callstack from inside that gap.
+      const matchingSamples = samples.filter(item => item.frames.some(frame => frameNameOf(frame) === name));
+      const candidates = matchingSamples.length > 0 ? matchingSamples : samples;
+      const sample = candidates.reduce((closest, item) =>
+        !closest || Math.abs(item.fraction - hoverFrac) < Math.abs(closest.fraction - hoverFrac)
+          ? item
+          : closest, null);
+      const stackLines = sample?.frames?.map((frame, index) => {
+        const frameName = frameNameOf(frame);
+        const selected = frameName === name ? ' class="ftl-tooltip-frame-current"' : '';
+        return `<div${selected}>${index}. ${this._esc(frameName)}</div>`;
+      }).join('') ?? '';
+      const stackPos = sample && this._threadRange
+        ? formatPos(posAtFraction(this._threadRange, sample.fraction))
+        : '';
+      const stackStr = stackLines
+        ? `<div class="ftl-tooltip-stack"><strong>Callstack${stackPos ? ` @ ${stackPos}` : ''}</strong>${stackLines}</div>`
+        : '';
       this._tooltipEl.innerHTML =
-        `<strong>${this._esc(name)}</strong><br>${count} samples (${pct}%)${rangeStr}`;
+        `<strong>${this._esc(name)}</strong><br>${count} samples (${pct}%)${rangeStr}${stackStr}`;
       this._tooltipEl.style.display = 'block';
       const bodyRect = this._bodyEl.getBoundingClientRect();
+      const stackEl = this._tooltipEl.querySelector('.ftl-tooltip-stack');
+      if (stackEl) {
+        stackEl.style.maxHeight = '';
+        stackEl.style.overflowY = '';
+        const fullHeight = this._tooltipEl.scrollHeight;
+        const availableHeight = Math.max(80, bodyRect.height - 28);
+        if (fullHeight > availableHeight) {
+          const chromeHeight = fullHeight - stackEl.scrollHeight;
+          stackEl.style.maxHeight = `${Math.max(40, availableHeight - chromeHeight)}px`;
+          stackEl.style.overflowY = 'auto';
+        }
+      }
       const tw = this._tooltipEl.offsetWidth;
       const th = this._tooltipEl.offsetHeight;
       const PAD = 14;

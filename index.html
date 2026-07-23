@@ -1766,17 +1766,24 @@
       .ftl-canvas-host {
         position: absolute;
         inset: 0;
-        overflow: hidden;
+        overflow-x: hidden;
+        overflow-y: auto;
         background: #0d1810;
         cursor: grab;
       }
       .ftl-canvas-svg { display: block; }
       .ftl-label-overlay {
         position: absolute;
-        inset: 0;
+        top: 0;
+        left: 0;
+        right: 0;
         pointer-events: none;
         overflow: hidden;
       }
+      /* When the SVG is taller than the host (deep callstack), the overlay
+         is given an explicit height matching the SVG and floats below the
+         SVG in document flow. The overlay's labels scroll with the host
+         so they stay aligned to their rects as the user pans up/down. */
       .ftl-label {
         position: absolute;
         font-family: Consolas, monospace;
@@ -1814,8 +1821,14 @@
         background: rgba(10, 22, 14, 0.95); color: #d4e8d8;
         border: 1px solid rgba(110, 180, 130, 0.6);
         border-radius: 6px; padding: 8px 14px; font-size: 12px;
-        max-width: none; white-space: nowrap; z-index: 10;
+        max-width: min(760px, calc(100% - 28px)); white-space: nowrap; z-index: 10;
       }
+      .ftl-tooltip-stack {
+        margin-top: 7px; padding-top: 6px;
+        border-top: 1px solid rgba(110, 180, 130, 0.35);
+      }
+      .ftl-tooltip-stack > strong { display: block; margin-bottom: 3px; color: #8fd3a5; }
+      .ftl-tooltip-frame-current { color: #fff; background: rgba(110, 180, 130, 0.2); }
       .ftl-frame { cursor: pointer; }
       .ftl-frame:hover rect { stroke: #fff; stroke-width: 1; opacity: 0.9; }
 
