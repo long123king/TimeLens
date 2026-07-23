@@ -289,18 +289,75 @@
       display: none;
     }
 
-    /* Home tab: show Usage Hints (in #home-stats) and Thread Detail */
+    /* Home tab: right-dock vertical order is Connection (top) · History log (bottom).
+   Thread-detail is hidden on Home since threads are visible on the left. */
     #app[data-active-tab="home"] #home-stats {
-      display: block;
+      display: flex;
+      flex-direction: column;
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow: hidden;
+      order: 2;
+    }
+    #app[data-active-tab="home"] #connection-panel {
+      order: 1;
     }
     #app[data-active-tab="home"] #thread-detail {
-      display: block;
+      display: none;
     }
-    .hs-hints {
-      margin: 6px 0 0 0; padding-left: 18px;
-      color: #c0d0b0; font-size: 11px; line-height: 1.7;
+    .hs-root {
+      display: flex; flex-direction: column;
+      max-height: 100%;
+      min-height: 0;
     }
-    .hs-hints li { margin-bottom: 4px; }
+    .hs-list {
+      display: flex; flex-direction: column;
+      gap: 2px;
+      overflow-y: auto;
+      overflow-x: hidden;
+      flex: 1 1 auto;
+      min-height: 0;
+      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      font-size: 10.5px;
+      line-height: 1.4;
+      scroll-behavior: smooth;
+    }
+    .hs-row {
+      display: grid;
+      grid-template-columns: 86px 14px 1fr auto;
+      column-gap: 6px;
+      align-items: center;
+      min-height: 18px;
+      padding: 2px 4px;
+      border-radius: 3px;
+      color: #c0d0b0;
+      white-space: nowrap;
+      overflow: hidden;
+      flex: 0 0 auto;
+    }
+    .hs-row:hover { background: rgba(255, 255, 255, 0.03); }
+    .hs-time   { color: #6a8a7a; font-size: 10px; }
+    .hs-icon   { color: #7ab890; font-weight: 700; text-align: center; }
+    .hs-path   { color: #d0e0c0; overflow: hidden; text-overflow: ellipsis; }
+    .hs-meta   { display: inline-flex; gap: 8px; color: #8aa090; font-size: 10px; }
+    .hs-size   { min-width: 36px; text-align: right; }
+    .hs-elapsed{ min-width: 48px; text-align: right; }
+    .hs-row-active     { background: rgba(122, 184, 144, 0.12); }
+    .hs-row-active .hs-icon   { color: #ffd66a; }
+    .hs-row-active .hs-elapsed{ color: #ffd66a; }
+    .hs-row-queued .hs-icon   { color: #6aa0d0; }
+    .hs-row-ok .hs-icon       { color: #7ab890; }
+    .hs-row-err .hs-row,
+    .hs-row-error             { color: #d89090; }
+    .hs-row-err .hs-icon,
+    .hs-row-error .hs-icon    { color: #e08080; }
+    .hs-row-cancelled .hs-icon{ color: #888; }
+    .hs-empty {
+      padding: 8px 4px;
+      color: #4a6a5a;
+      font-size: 11px;
+      font-style: italic;
+    }
 
     .dock-panel {
       background: rgba(30, 30, 30, 0.95);

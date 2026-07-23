@@ -1463,7 +1463,7 @@ export default class App {
 
     const homeStatsContainer = document.getElementById('home-stats');
     if (homeStatsContainer) {
-      this.homeStatsView = new HomeStatsView(homeStatsContainer);
+      this.homeStatsView = new HomeStatsView(homeStatsContainer, this.apiClient);
       this.homeStatsView.setDisconnected();
     }
 
@@ -1563,10 +1563,9 @@ export default class App {
         const innerH = window.innerHeight;
         const offset = Math.max(0, innerH * 0.5 - 18 + 32);
         this.timeline.setThreadsTopOffset(offset);
-        // Full viewport width so thread lanes extend under the right-dock.
-        const fullW = Math.max(this.viewport.width - this.viewport.layout.margin * 2,
-                               this.viewport.visualizationWidth);
-        this.timeline.resize(fullW, this.viewport.timelineHeight);
+        // Thread lanes align with modules panel (same right edge as the
+        // home-workspace column) instead of extending under the right-dock.
+        this.timeline.resize(this.viewport.visualizationWidth, this.viewport.timelineHeight);
       }
     }
     if (nextTab === 'memorylayout') {
@@ -2129,12 +2128,9 @@ export default class App {
     this.viewport.resize(this.pixiApp.screen.width, this.pixiApp.screen.height);
 
     if (this.timeline) {
-      // Home tab uses full viewport width (thread lanes extend under right-dock).
-      const tlWidth = this.state.activeTab === 'home'
-        ? Math.max(this.viewport.width - this.viewport.layout.margin * 2,
-                   this.viewport.visualizationWidth)
-        : this.viewport.visualizationWidth;
-      this.timeline.resize(tlWidth, this.viewport.timelineHeight);
+      // All tabs share the same visualization width — thread lanes stop
+      // at the right-dock boundary (matches modules panel alignment).
+      this.timeline.resize(this.viewport.visualizationWidth, this.viewport.timelineHeight);
     }
 
     if (this.memoryView) {

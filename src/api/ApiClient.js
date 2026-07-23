@@ -74,7 +74,7 @@ export default class ApiClient {
     this._queue = [];
   }
 
-  _addHistory(item, status, startTime, endTime, detail = '') {
+  _addHistory(item, status, startTime, endTime, detail = '', responseSize = 0) {
     const entry = {
       id: item.id,
       label: item.label,
@@ -85,6 +85,7 @@ export default class ApiClient {
       elapsedMs: endTime - startTime,
       status,
       detail,
+      responseSize,
     };
     this._history.push(entry);
     if (this._history.length > 200) this._history.shift();
@@ -158,9 +159,12 @@ export default class ApiClient {
       try {
         const result = await item.fn(this._activeController.signal);
         item.resolve(result);
-        this._addHistory(item, 'ok', this._activeStart, Date.now());
+        const isText = typeof result === 'string';
+        const responseSize = isText
+          ? result.length
+          : (() => { try { return JSON.stringify(result).length; } catch { return 0; } })();
+        this._addHistory(item, 'ok', this._activeStart, Date.now(), '', responseSize);
         if (this._recording && !this._interceptor?.active) {
-          const isText = typeof result === 'string';
           this._recordingBuffer.push({
             path: item._path || '',
             status: 200,
@@ -173,7 +177,7 @@ export default class ApiClient {
       } catch (err) {
         item.reject(err);
         this._addHistory(item, 'error', this._activeStart, Date.now(),
-          err.message || err.code || String(err));
+          err.message || err.code || String(err), 0);
         if (this._recording && !this._interceptor?.active) {
           this._recordingBuffer.push({
             path: item._path || '',
