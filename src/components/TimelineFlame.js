@@ -646,7 +646,7 @@ export default class TimelineFlameView {
       svg.setAttribute('viewBox', `0 0 ${svgWidth} ${svgHeight}`);
       svg.setAttribute('width', String(svgWidth));
       svg.setAttribute('height', String(svgHeight));
-      if (this._labelOverlay) this._labelOverlay.style.height = '';
+      if (this._labelOverlay) this._labelOverlay.style.height = `${svgHeight}px`;
       this._clearLabelOverlay();
       this._applyViewBox();
       return;
@@ -1106,29 +1106,42 @@ export default class TimelineFlameView {
           : closest, null);
       const stackLines = sample?.frames?.map((frame, index) => {
         const frameName = frameNameOf(frame);
-        const selected = frameName === name ? ' class="ftl-tooltip-frame-current"' : '';
-        return `<div${selected}>${index}. ${this._esc(frameName)}</div>`;
+        const selected = frameName === name
+          ? ' class="ftl-tooltip-frame-current" aria-current="true"'
+          : '';
+        const marker = frameName === name ? '▶ CURRENT FRAME ' : '';
+        const displayName = frameName.length > 56 ? `${frameName.slice(0, 53)}...` : frameName;
+        return `<div${selected} title="${this._esc(frameName)}"><span class="ftl-tooltip-frame-marker">${marker}</span><span class="ftl-tooltip-frame-name">${index}. ${this._esc(displayName)}</span></div>`;
       }).join('') ?? '';
       const stackPos = sample && this._threadRange
         ? formatPos(posAtFraction(this._threadRange, sample.fraction))
         : '';
       const stackStr = stackLines
-        ? `<div class="ftl-tooltip-stack"><strong>Callstack${stackPos ? ` @ ${stackPos}` : ''}</strong>${stackLines}</div>`
+        ? `<div class="ftl-tooltip-stack"><strong>Callstack${stackPos ? ` @ ${stackPos}` : ''}</strong><div class="ftl-tooltip-frames">${stackLines}</div></div>`
         : '';
       this._tooltipEl.innerHTML =
         `<strong>${this._esc(name)}</strong><br>${count} samples (${pct}%)${rangeStr}${stackStr}`;
       this._tooltipEl.style.display = 'block';
       const bodyRect = this._bodyEl.getBoundingClientRect();
       const stackEl = this._tooltipEl.querySelector('.ftl-tooltip-stack');
-      if (stackEl) {
+      const framesEl = this._tooltipEl.querySelector('.ftl-tooltip-frames');
+      if (stackEl && framesEl) {
         stackEl.style.maxHeight = '';
         stackEl.style.overflowY = '';
+        framesEl.style.columnWidth = '';
         const fullHeight = this._tooltipEl.scrollHeight;
         const availableHeight = Math.max(80, bodyRect.height - 28);
         if (fullHeight > availableHeight) {
           const chromeHeight = fullHeight - stackEl.scrollHeight;
-          stackEl.style.maxHeight = `${Math.max(40, availableHeight - chromeHeight)}px`;
-          stackEl.style.overflowY = 'auto';
+          const frameCount = framesEl.children.length;
+          const columns = frameCount > 24 ? 3 : 2;
+          const tooltipWidth = Math.min(1100, Math.max(320, bodyRect.width - 28));
+          framesEl.style.columnWidth = `${Math.max(220, Math.floor((tooltipWidth - 28 - (columns - 1) * 18) / columns))}px`;
+          const multiColumnHeight = this._tooltipEl.scrollHeight;
+          if (multiColumnHeight > availableHeight) {
+            stackEl.style.maxHeight = `${Math.max(40, availableHeight - chromeHeight)}px`;
+            stackEl.style.overflowY = 'auto';
+          }
         }
       }
       const tw = this._tooltipEl.offsetWidth;
