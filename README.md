@@ -4,13 +4,13 @@ TimeLens is a PixiJS + Vite frontend for exploring live WinDbg extension data, w
 
 ## Demo
 
-Preview (renders inline on GitHub):
+A live, browser-only demo is hosted on GitHub Pages — no WinDbg or dk server required:
 
-![TimeLens Demo](demo/demo.gif)
+**https://long123king.github.io/TimeLens/**
 
-Open full GIF file:
+The hosted demo is the same single-page app you build locally (`npm run build`); on first load it fetches the bundled storyline at `/storyline-1783155058679.storyline.json` (served from `public/`) and enters **storyline replay mode**. Use the always-visible REPLAY bar to step through the recorded actions (Prev / Next / Reset, plus Space / Shift+Space).
 
-- [demo/demo.gif](demo/demo.gif)
+You can replay your own traces too: in the app, use the **Request Queue → Load Storyline…** button, or drag a `.storyline.json` file onto the page.
 
 ## Current Status
 
@@ -94,6 +94,30 @@ Dev server default URL:
 ```text
 http://localhost:5173
 ```
+
+### Pointing at your own WinDbg server
+
+The dev server proxies `/api` requests to the dk HTTP server started above.
+By default it targets the maintainer's dev machine; override it by copying
+`.env.example` to `.env.local` and setting `VITE_DK_SERVER_URL`:
+
+```bash
+cp .env.example .env.local
+# then edit .env.local:
+# VITE_DK_SERVER_URL=http://<your-windbg-host>:8080
+```
+
+`.env.local` is gitignored, so this stays local to your machine.
+
+## Testing & Linting
+
+```bash
+npm test   # Vitest — unit tests (ApiClient request queue)
+npm run lint
+```
+
+Both run in CI on every push/PR (`.github/workflows/ci.yml`), alongside a
+production build.
 
 ## Production Build
 

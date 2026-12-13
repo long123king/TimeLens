@@ -1,4 +1,5 @@
 import MemoryPageView from './MemoryPageView.js';
+import { escapeHtml } from '../utils/Formatters.js';
 
 const STRUCTURE_ORDER = ['PEB', 'LDR', 'ProcessParameters', 'TEB'];
 const PAGE_SIZE = 0x1000n;
@@ -507,10 +508,6 @@ export default class EnvironmentView {
   }
 
   _esc(value) {
-    return String(value ?? '')
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+    return escapeHtml(value);
   }
 }

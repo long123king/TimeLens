@@ -1,3 +1,5 @@
+import { escapeHtml as sharedEscapeHtml } from '../utils/Formatters.js';
+
 const MAX_HISTORY_ITEMS = 100;
 
 /**
@@ -301,12 +303,7 @@ export default class CommandConsole {
   }
 
   escapeHtml(text) {
-    return text
-      .replaceAll('&', '&amp;')
-      .replaceAll('<', '&lt;')
-      .replaceAll('>', '&gt;')
-      .replaceAll('"', '&quot;')
-      .replaceAll("'", '&#39;');
+    return sharedEscapeHtml(text);
   }
 
   onExecute = null;

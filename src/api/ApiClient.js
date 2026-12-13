@@ -38,6 +38,19 @@ export default class ApiClient {
     this._activeStart = 0;      // timestamp when current item started
     this._nextId = 1;
     this._history = [];         // [{ id, label, priority, path, startTime, endTime, elapsedMs, status, error? }]
+    this._recording = true;
+    this._recordingBuffer = []; // [{ path, status, duration, responseBody, responseText }]
+    this._interceptor = null;   // StorylineInterceptor instance for replay mode
+  }
+
+  drainRecordingBuffer() {
+    const buf = this._recordingBuffer;
+    this._recordingBuffer = [];
+    return buf;
+  }
+
+  setInterceptor(interceptor) {
+    this._interceptor = interceptor || null;
   }
 
   /**
@@ -112,9 +125,9 @@ export default class ApiClient {
   }
 
   /** Enqueue a request. priority: 'normal' (default) or 'high'. */
-  _enqueue(fn, { priority = 'normal', label = '' } = {}) {
+  _enqueue(fn, { priority = 'normal', label = '', _path = '' } = {}) {
     return new Promise((resolve, reject) => {
-      const item = { id: this._nextId++, fn, resolve, reject, priority, label };
+      const item = { id: this._nextId++, fn, resolve, reject, priority, label, _path };
       if (priority === 'high') {
         // Insert after any currently-processing item, before other queued items
         const firstNormal = this._queue.findIndex(i => i.priority !== 'high');
@@ -142,10 +155,29 @@ export default class ApiClient {
         const result = await item.fn(this._activeController.signal);
         item.resolve(result);
         this._addHistory(item, 'ok', this._activeStart, Date.now());
+        if (this._recording && !this._interceptor?.active) {
+          const isText = typeof result === 'string';
+          this._recordingBuffer.push({
+            path: item._path || '',
+            status: 200,
+            duration: Date.now() - this._activeStart,
+            responseType: isText ? 'text' : 'json',
+            responseBody: isText ? null : result,
+            responseText: isText ? result : null,
+          });
+        }
       } catch (err) {
         item.reject(err);
         this._addHistory(item, 'error', this._activeStart, Date.now(),
           err.message || err.code || String(err));
+        if (this._recording && !this._interceptor?.active) {
+          this._recordingBuffer.push({
+            path: item._path || '',
+            status: err.status || 0,
+            duration: Date.now() - this._activeStart,
+            responseBody: null,
+          });
+        }
       } finally {
         this._activeController = null;
         this._activeLabel = '';
@@ -205,6 +237,26 @@ export default class ApiClient {
     if (threadId != null) { parts.push(`thread_id=${encodeURIComponent(String(threadId))}`); parts.push(`threadId=${encodeURIComponent(String(threadId))}`); }
     if (address) parts.push(`address=${encodeURIComponent(String(address))}`);
     return this._request(`/page/render?${parts.join('&')}`, { maxRetries: 0, timeoutMs: 10000, dedupe: false });
+  }
+
+  // Code-page render: returns bytes + disasm only, no annotations.
+  // The frontend is expected to have already determined the page type
+  // (via PE-section inspection) before calling this.
+  getPageRenderCode({ major, minor, threadId, address } = {}) {
+    const parts = [];
+    if (major != null) { parts.push(`major=${encodeURIComponent(String(major))}`); parts.push(`minor=${encodeURIComponent(String(minor ?? 0))}`); }
+    if (threadId != null) { parts.push(`thread_id=${encodeURIComponent(String(threadId))}`); parts.push(`threadId=${encodeURIComponent(String(threadId))}`); }
+    if (address) parts.push(`address=${encodeURIComponent(String(address))}`);
+    return this._request(`/page/render/code?${parts.join('&')}`, { maxRetries: 0, timeoutMs: 10000, dedupe: false });
+  }
+
+  // Data-page render: returns bytes + annotations only, no disasm.
+  getPageRenderData({ major, minor, threadId, address } = {}) {
+    const parts = [];
+    if (major != null) { parts.push(`major=${encodeURIComponent(String(major))}`); parts.push(`minor=${encodeURIComponent(String(minor ?? 0))}`); }
+    if (threadId != null) { parts.push(`thread_id=${encodeURIComponent(String(threadId))}`); parts.push(`threadId=${encodeURIComponent(String(threadId))}`); }
+    if (address) parts.push(`address=${encodeURIComponent(String(address))}`);
+    return this._request(`/page/render/data?${parts.join('&')}`, { maxRetries: 0, timeoutMs: 10000, dedupe: false });
   }
 
   getMemory({ start, end } = {}) {
@@ -394,6 +446,17 @@ export default class ApiClient {
   }
 
   async _fetchWithTimeout(url, requestId, timeoutMs, _queueSignal = null) {
+    if (this._interceptor?.active) {
+      const fixture = this._interceptor.intercept(url);
+      if (fixture) {
+        await new Promise((r) => setTimeout(r, 20));
+        const body = fixture.text ?? JSON.stringify(fixture.body);
+        return new Response(body, {
+          status: fixture.status,
+          headers: { 'content-type': fixture.contentType || 'application/json' },
+        });
+      }
+    }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {

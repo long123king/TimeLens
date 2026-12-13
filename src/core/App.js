@@ -3,6 +3,7 @@ import Viewport from './Viewport.js';
 import Timeline from '../components/Timeline.js';
 import MemoryView from '../components/MemoryView.js';
 import MemoryPageView from '../components/MemoryPageView.js';
+import MemoryPageSvgView from '../components/MemoryPageSvgView.js';
 import Controls from '../components/Controls.js';
 import ApiClient from '../api/ApiClient.js';
 import ConnectionMonitor from '../api/ConnectionMonitor.js';
@@ -19,7 +20,16 @@ import MemAccessView from '../components/MemAccessView.js';
 import FlameGraphView from '../components/FlameGraphView.js';
 import QueueView from '../components/QueueView.js';
 import PositionView from '../components/PositionView.js';
-import MemoryPageSvgView from '../components/MemoryPageSvgView.js';
+import HomeView from '../components/HomeView.js';
+import HomeRightDock from '../components/HomeRightDock.js';
+import ReplayBar from '../components/ReplayBar.js';
+import StorylineRecorder from './StorylineRecorder.js';
+import StorylinePlayer from './StorylinePlayer.js';
+import StorylineInterceptor from '../api/StorylineInterceptor.js';
+import { MIN_ZOOM_LEVEL, MAX_ZOOM_LEVEL } from '../utils/ZoomController.js';
+import { getPeSectionPermission, getPeSectionSpan, parsePeBigInt } from '../utils/PeSectionUtils.js';
+import { escapeHtml } from '../utils/Formatters.js';
+import { treemap, treemapSquarify, hierarchy } from 'd3-hierarchy';
 
 const TIMELINE_HEIGHT = 220; // fallback only; actual height from viewport.timelineHeight
 
@@ -28,14 +38,17 @@ const TIMELINE_HEIGHT = 220; // fallback only; actual height from viewport.timel
  * Coordinates all components and manages application state
  */
 export default class App {
-  constructor(pixiApp) {
+  constructor(pixiApp, options = {}) {
     this.pixiApp = pixiApp;
+    this._storylineArchive = options.storylineArchive || options.storylinArchive || null;
     // API layer must be created before DataManager so callstack requests
     // flow through the shared request queue
     this.apiClient = new ApiClient();
     this.connectionMonitor = new ConnectionMonitor(this.apiClient);
     this.dataManager = new DataManager(this.apiClient);
     this.viewport = new Viewport(pixiApp);
+    this._recorder = null;       // StorylineRecorder (recording mode)
+    this._player = null;         // StorylinePlayer (replay mode)
 
     // Application state
     this.state = {
@@ -44,7 +57,7 @@ export default class App {
       currentPosition: null,
       isPlaying: false,
       playbackSpeed: 1,
-      zoomLevel: 0,
+      zoomLevel: MIN_ZOOM_LEVEL,
       selectedAddress: null,
       memoryData: null,
       events: [],
@@ -73,8 +86,12 @@ export default class App {
     this.memaccessView = null;
     this.flamegraphView = null;
     this.queueView = null;
+    this.replayBar = null;
     this.positionView = null;
+    this.homeView = null;
+    this.homeRightDock = null;
     this._threadLifetimes = new Map(); // threadId → { start, end }
+    this._sectionPermissions = [];     // [{start: BigInt, end: BigInt, perm: string}] from PE sections
     this.latestRegisters = null;
 
     // Components
@@ -93,14 +110,70 @@ export default class App {
       this.connectionPanel.onStopRequested = () => this._requestServerStop();
       this.connectionPanel.setDisconnected();
 
+      // Surface otherwise-silent uncaught errors instead of letting them
+      // vanish into the console mid-session.
+      window.addEventListener('error', (event) => {
+        console.error('[App] Uncaught error:', event.error ?? event.message);
+        this.notificationBar?.show(`Unexpected error: ${event.error?.message ?? event.message}`, 'error');
+      });
+      window.addEventListener('unhandledrejection', (event) => {
+        console.error('[App] Unhandled promise rejection:', event.reason);
+        const message = event.reason?.message ?? String(event.reason);
+        this.notificationBar?.show(`Unexpected error: ${message}`, 'error');
+      });
+
+      // ReplayBar is independent of the rest of the workspace, so mount it
+      // early so _initReplayMode can drive it before initializeComponents().
+      this.replayBar = new ReplayBar();
+      this.replayBar.onPrev = () => this._player?.retreat();
+      this.replayBar.onNext = () => this._player?.advance();
+      this.replayBar.onReset = async () => {
+        if (!this._player) return;
+        await this._player.goTo(0);
+      };
+      this.replayBar.hide();
+
+      document.querySelectorAll('[data-nav]').forEach(el => {
+        if (el.closest('#workspace-tabs')) return;
+        el.addEventListener('click', (e) => {
+          const target = el.getAttribute('data-nav');
+          if (!target) return;
+          if (target === 'position' && el.id === 'info-position') {
+            const pos = this.state.currentPosition;
+            const tid = this.state.activeThreadId;
+            if (pos?.major != null) {
+              this._openPosition(pos.major, Number(pos.minor ?? 0), tid);
+            } else {
+              this.setActiveTab('position');
+              this._recordUserAction('tab-switch', { tabTarget: 'position' }, 'Tab → "position"');
+            }
+          } else if (target === 'position') {
+            this.setActiveTab('position');
+            this._recordUserAction('tab-switch', { tabTarget: 'position' }, 'Tab → "position"');
+          } else {
+            this.setActiveTab(target);
+            this._recordUserAction('tab-switch', { tabTarget: target }, `Tab → "${target}"`);
+          }
+        });
+      });
+
       this.connectionMonitor.onStateChange = (connected, serverData) =>
         this._handleConnectionChange(connected, serverData);
       this.connectionMonitor.onStatusUpdate = (statusResponse) =>
         this._handleStatusUpdate(statusResponse);
+
+      if (this._isReplayMode()) {
+        await this._initReplayMode();
+      }
+
       this.connectionMonitor.start();
 
       // Load scaffold data (falls back to mock until Phase 2-5 routes are live)
       await this.loadInitialData();
+
+    if (!this._isReplayMode()) {
+      this._recorder = new StorylineRecorder(this.apiClient);
+    }
 
     // Initialize components
     this.initializeComponents();
@@ -112,6 +185,7 @@ export default class App {
     // Setup animation loop
     this.setupAnimationLoop();
 
+    this._initialized = true;
     console.log('Application initialized');
   }
 
@@ -119,6 +193,277 @@ export default class App {
     // Visualization data populated from live backend once connected.
     this.state.memoryData = null;
     this.state.events = [];
+  }
+
+  _isReplayMode() {
+    return !!this._storylineArchive;
+  }
+
+  async _initReplayMode() {
+    let archive = this._storylineArchive;
+    // Filter out spurious timeline-seek steps that are artifacts of the
+    // thread-select handler (it used to call handleTimeCommit, which
+    // recorded an extra timeline-seek). A spurious step has the form
+    // timeline-seek followed by a thread-select with the same timestamp.
+    archive = this._stripSpuriousTimelineSeeks(archive);
+    this._storylineArchive = archive;
+
+    const interceptor = new StorylineInterceptor();
+    this.apiClient.setInterceptor(interceptor);
+
+    this._player = new StorylinePlayer(archive, this.apiClient, interceptor);
+
+    const refreshReplayBar = () => {
+      if (!this.replayBar || !this._player) return;
+      const idx = this._player.currentIndex;
+      // Before any step is applied (idx === -1) preview step 0 so the
+      // user knows what Next will do; afterwards show the just-applied step.
+      const step = this._player.currentStep
+                ?? (this._player.totalSteps > 0 ? this._player.steps[0] : null);
+      this.replayBar.setCurrentStep(
+        idx,
+        this._player.totalSteps,
+        step?.type ?? '',
+        step?.description ?? '',
+      );
+      this.replayBar.setAvailability({
+        canAdvance: this._player.canAdvance,
+        canRetreat: this._player.canRetreat,
+      });
+    };
+
+    this._player.onStepReplayed = (index) => {
+      refreshReplayBar();
+      const step = this._player.currentStep;
+      if (step) {
+        this.notificationBar.show(
+          `Step ${index + 1}/${archive.stepCount}: ${step.type} — ${step.description}`,
+          'info',
+        );
+      }
+    };
+
+    this._player.setActionHandlers({
+      'init': () => {},
+      'tab-switch': (a) => { this.setActiveTab(a.tabTarget); },
+      'timeline-seek': (a) => {
+        // Switch to the Timeline tab so the user can see the seek
+        // happen. Without this, a timeline-seek recorded while the user
+        // was on another tab (e.g. after a module-click) produces no
+        // visible UI change during replay.
+        this.setActiveTab('timeline');
+        if (a.time != null) this.state.currentTime = a.time;
+        this.handleTimeCommit(this.state.currentTime, a.position ?? null);
+      },
+      'thread-select': (a) => {
+        // Switch to the Timeline tab so the user can see the thread
+        // selection update in the thread lanes.
+        this.setActiveTab('timeline');
+        this.state.activeThreadId = a.threadId;
+        this._renderTimelineThreadsMeta();
+        this.timeline?.setActiveThreadId(a.threadId);
+        this.handleTimeCommit(this.state.currentTime);
+      },
+      'address-click': (a) => { this.handleAddressSelect(a.address); },
+      'module-click': (a) => {
+        if (a?.target === 'pe') {
+          this._openModuleInPe(a.address);
+        } else {
+          this._openModuleInMemoryLayout(a.address);
+        }
+      },
+      'position-open': (a) => {
+        this.setActiveTab('position');
+        this.positionView?.load(a.major, a.minor, a.threadId);
+      },
+      'page-navigate': (a) => {
+        this.setActiveTab('page');
+        this._navigatePageSvg(a.address);
+      },
+      'search': (a) => { this._replaySearch(a); },
+      'command': (a) => { this._replayCommand(a); },
+      'mem-access': (a) => { this._replayMemAccess(a); },
+      'flamegraph': (a) => { this._replayFlamegraph(a); },
+      'auto': (a) => { /* no UI side-effect for 'auto' steps */ },
+    });
+
+    this._player.setResetHandler(async () => {
+      this.state.currentTime = 0;
+      this.state.currentPosition = null;
+      this.state.activeTab = 'timeline';
+      this.state.activeThreadId = null;
+      this.state.selectedAddress = null;
+      this.state.selectedPeImageBase = '';
+      this.setActiveTab('timeline');
+      refreshReplayBar();
+    });
+
+    interceptor.loadArchive(archive);
+
+    this.replayBar?.show();
+    refreshReplayBar();
+
+    this.notificationBar.show(
+      `Replay mode — ${archive.stepCount} steps, ${archive.requestCount} requests. Press Space / Shift+Space to step.`,
+      'info',
+    );
+
+    // Establish the home/reset state but DO NOT auto-apply step 0.
+    // The user starts the replay from a clean Timeline view and
+    // explicitly advances with Next / Space.
+    if (this._player._onReset) {
+      await this._player._onReset();
+    }
+    refreshReplayBar();
+  }
+
+  // -- replay action handlers ------------------------------------------------
+
+  _replaySearch(action) {
+    const category = action?.category;
+    const query = action?.searchQuery ?? action?.query ?? '';
+    if (category === 'function-calls') {
+      this.setActiveTab('function');
+      if (this.functionCallBrowser && query) {
+        this.functionCallBrowser.input.value = String(query);
+        this.functionCallBrowser.handleSubmit();
+      }
+    } else if (category === 'strings') {
+      this.setActiveTab('strings');
+      if (this.stringsView && query) {
+        this.stringsView._queryInput.value = String(query);
+        if (action?.limit) this.stringsView._limitInput.value = String(action.limit);
+        this.stringsView._submitSearch();
+      }
+    }
+  }
+
+  async _replayCommand(action) {
+    const command = action?.commandText;
+    if (!command) return;
+    this.setActiveTab('command');
+    if (this.commandConsole) {
+      if (this.commandConsole.input) {
+        this.commandConsole.input.value = String(command);
+      }
+      await this.commandConsole.handleSubmit();
+      // CommandConsole.handleSubmit clears the input in its finally block
+      // (normal user flow). For replay we want the command to remain
+      // visible in the input so the user can see what was just executed,
+      // matching how function-calls / strings / mem-access retain their
+      // inputs after submit.
+      if (this.commandConsole.input) {
+        this.commandConsole.input.value = String(command);
+      }
+    }
+  }
+
+  _replayMemAccess(action) {
+    const startAddr = action?.startAddr;
+    const endAddr = action?.endAddr;
+    const mode = action?.mode ?? 'W';
+    if (!this.memaccessView) {
+      this.setActiveTab('memaccess');
+      return;
+    }
+    this.setActiveTab('memaccess');
+    const view = this.memaccessView;
+    this.apiClient.drainQueue();
+    requestAnimationFrame(() => {
+      view.acceptPrefill(String(startAddr), String(endAddr), String(mode));
+      if (action?.timeStartPct != null && view._timeStartPctInput) {
+        view._timeStartPctInput.value = String(action.timeStartPct);
+      }
+      if (action?.timeEndPct != null && view._timeEndPctInput) {
+        view._timeEndPctInput.value = String(action.timeEndPct);
+      }
+      // Only re-fire a search when the original action had a time range
+      // (i.e. this was a recorded Search click, not just a flamegraph prefill).
+      if (action?.timeStartPct != null || action?.timeEndPct != null) {
+        view._submitSearch();
+      }
+    });
+  }
+
+  _replayFlamegraph(action) {
+    // Show the Flame Graph tab. The frame the user clicked is already
+    // present in the view's rendered data (loaded from the fixture map
+    // when the tab was first activated), so we do NOT re-fire onClickFrame:
+    // doing so would call _openMemAccessRange and navigate away from this
+    // tab to memaccess, which is the wrong destination for a flamegraph
+    // step (mem-access is its own separate step in the archive).
+    this.setActiveTab('flamegraph');
+  }
+
+  /**
+   * Load a storyline archive and enter replay mode at runtime.
+   * Safe to call before initialize() — the archive will be picked up
+   * once initialization reaches the replay-mode branch.
+   */
+  loadStorylineArchive(archive) {
+    if (!archive || !Array.isArray(archive.steps)) {
+      this.notificationBar?.show('Invalid storyline archive (missing steps[])', 'error');
+      return false;
+    }
+    this._storylineArchive = archive;
+    if (this._isReplayMode() && this._initialized) {
+      this._initReplayMode().catch((err) => {
+        this.notificationBar?.show(`Replay init failed: ${err.message}`, 'error');
+      });
+    } else {
+      this.notificationBar?.show(
+        `Storyline queued (${archive.stepCount} steps) — will load after init`,
+        'info',
+      );
+    }
+    return true;
+  }
+
+  _stripSpuriousTimelineSeeks(archive) {
+    if (!archive?.steps?.length) return archive;
+    const out = [];
+    for (let i = 0; i < archive.steps.length; i++) {
+      const step = archive.steps[i];
+      const next = archive.steps[i + 1];
+      // Drop a timeline-seek step that is immediately followed by a
+      // thread-select with the same timestamp. Such a step was a recording
+      // artifact of the thread-select handler (it called handleTimeCommit
+      // internally, which recorded a no-op timeline-seek).
+      if (step?.type === 'timeline-seek'
+          && next?.type === 'thread-select'
+          && step.timestamp === next.timestamp) {
+        continue;
+      }
+      out.push(step);
+    }
+    if (out.length === archive.steps.length) return archive;
+    return { ...archive, steps: out, stepCount: out.length };
+  }
+
+  async _recordUserAction(type, action = {}, description = '') {
+    if (!this._recorder) return;
+    // Coalesce mem-access: a probe is a single user action, regardless of
+    // how many progressive Search clicks the user did within it. When a
+    // mem-access action follows a mem-access step, overwrite the last step
+    // in place so the archive stores the final probe state.
+    if (type === 'mem-access' && this._recorder.steps.length > 0) {
+      const last = this._recorder.steps[this._recorder.steps.length - 1];
+      if (last.type === 'mem-access') {
+        try { await this.apiClient.waitForIdle(3000); } catch {}
+        const requests = this.apiClient.drainRecordingBuffer();
+        last.action = action;
+        last.description = description;
+        last.timestamp = Date.now();
+        last.relativeMs = Date.now() - this._recorder.startTime;
+        last.requests = requests ?? [];
+        return;
+      }
+    }
+    try {
+      await this.apiClient.waitForIdle(3000);
+    } catch {}
+    const requests = this.apiClient.drainRecordingBuffer();
+    this._recorder.capture({ type, action, description, requests });
   }
 
     // ---------- Phase 1 connection handling ----------------------------------
@@ -136,7 +481,10 @@ export default class App {
         this.memaccessView?.setDisconnected();
         this.flamegraphView?.setDisconnected();
         this.queueView?.setDisconnected();
+        this.replayBar?.hide();
         this.positionView?.setDisconnected();
+        this.homeView?.setDisconnected();
+        this.homeRightDock?.setModules([]);
         if (this.state.traceInfo !== null) {
           this.notificationBar.show('dk server disconnected', 'warning');
         }
@@ -150,9 +498,11 @@ export default class App {
         this.state.currentPosition = null;
         if (this.timeline) {
           this.timeline.setMajorRange(null, null, null, null);
-          this.timeline.setModules([]);
+          this.timeline.setThreadsTopOffset(0);
           this.timeline.setThreads([]);
         }
+        this._renderTimelineModules();
+        this._renderTimelineThreadsMeta();
       }
     }
 
@@ -171,6 +521,7 @@ export default class App {
         this.connectionPanel.setConnected(serverData?.server, trace);
         // Pass trace info to mem-access view for time range display
         this.memaccessView?.setTraceInfo(trace);
+        this.homeView?.setTraceInfo(trace);
 
         if (trace?.available && trace?.firstPos && trace?.lastPos) {
           this.state.timeBounds = { first: trace.firstPos, last: trace.lastPos };
@@ -186,6 +537,9 @@ export default class App {
               trace.lastPos.minor,
             );
           }
+          this.positionView?.setTraceBounds(this.state.timeBounds);
+          this.homeView?.setTraceBounds(this.state.timeBounds);
+          this.homeRightDock?.setTraceBounds(this.state.timeBounds);
         }
       } catch (err) {
         // Server is up but trace-info failed — show partial status
@@ -193,14 +547,29 @@ export default class App {
         this.notificationBar.show(`Trace info unavailable: ${err.message}`, 'error');
       }
 
-      // Phase 2: fetch module lanes regardless of trace-info outcome
-      this._fetchModules();
+      // Phase 2: ensure modules loaded before threads trigger position loads
+      await this._fetchModules();
       this._fetchThreads();
       this._fetchThreadLifetimes();
       this._fetchMemoryLayout();
       this._fetchEnvironment();
       this._refreshModelHome();
       this._fetchPe();
+
+      // Enable all tabs now that core data is loaded
+      this._enableAllTabs();
+    }
+
+    _enableAllTabs() {
+      if (this._tabsReady) return;
+      this._tabsReady = true;
+      document.querySelectorAll('[data-tab-target]').forEach((button) => {
+        button.disabled = false;
+      });
+
+      if (this._recorder && this._recorder.steps.length === 0) {
+        this._recorder.captureInit();
+      }
     }
 
     async _fetchModules() {
@@ -208,11 +577,238 @@ export default class App {
         const response = await this.apiClient.getModules();
         const modules = response.modules ?? [];
         this.state.modules = modules;
-        if (this.timeline) {
-          this.timeline.setModules(modules);
-        }
+        this._renderTimelineModules();
+        this.homeRightDock?.setModules(modules);
+        // Build section-permission cache for page classification. This must
+        // finish before we enable tabs — otherwise a user clicking into
+        // Position/Page before the cache is ready will get a false "data
+        // page" classification for every address.
+        await this._buildSectionPermissionCache(modules);
       } catch (err) {
         this.notificationBar.show(`Module data unavailable: ${err.message}`, 'warning');
+      }
+    }
+
+    async _buildSectionPermissionCache(modules) {
+      const sections = [];
+      const failures = [];
+      for (const m of (modules ?? [])) {
+        const base = parsePeBigInt(m.baseAddress) ?? 0n;
+        if (base === 0n) continue;
+        try {
+          const peData = await this.apiClient.getPe('0x' + base.toString(16));
+          for (const s of (peData?.sections ?? [])) {
+            const span = getPeSectionSpan(s, base);
+            if (!span) continue;
+            sections.push({
+              start: span.start,
+              end: span.endExclusive,
+              perm: getPeSectionPermission(s.characteristics),
+            });
+          }
+        } catch (err) {
+          failures.push({ module: m?.name ?? '?', base: m?.baseAddress, err: err?.message ?? String(err) });
+        }
+      }
+      if (failures.length && typeof console !== 'undefined') {
+        console.warn(`[App] PE fetch failed for ${failures.length} module(s); ` +
+          `page classification will miss them. First failure:`, failures[0]);
+      }
+      this._sectionPermissions = sections;
+    }
+
+    getSectionPermissionForAddress(addr) {
+      const big = parsePeBigInt(addr);
+      if (big == null) return '';
+      for (const s of (this._sectionPermissions ?? [])) {
+        if (big >= s.start && big < s.end) return s.perm || '';
+      }
+      return '';
+    }
+
+    isCodeAddress(addr) {
+      return this.getSectionPermissionForAddress(addr).includes('x');
+    }
+
+    _attachSectionPermission(pageData, address) {
+      if (!pageData || typeof pageData !== 'object') return pageData;
+      const sectionPerm = this.getSectionPermissionForAddress(address);
+      pageData.sectionPermission = sectionPerm || 'none';
+      return pageData;
+    }
+
+    _renderTimelineModules() {
+      const modules = this.state.modules ?? [];
+      const barsEl = document.getElementById('hm-timeline-modules-bars');
+      const metaEl = document.getElementById('hm-timeline-modules-meta');
+      if (!barsEl) return;
+
+      const MODULE_COLORS = [
+        '#4ec9b0', '#dcdcaa', '#9cdcfe', '#ce9178', '#c586c0',
+        '#4fc1ff', '#b5cea8', '#f44747',
+      ];
+
+      if (!modules.length) {
+        barsEl.innerHTML = '<div class="hm-module-bars-empty">No modules loaded</div>';
+        if (metaEl) metaEl.textContent = '';
+        return;
+      }
+
+      if (metaEl) {
+        const main = modules.find(m => m.isMain);
+        const totalMB = modules.reduce((sum, m) => sum + (m.imageSize || 0), 0) / 1024 / 1024;
+        metaEl.textContent = `${modules.length} loaded · ${totalMB.toFixed(1)} MB` + (main ? ` · main: ${this._esc(main.name || main.path || '?')}` : '');
+      }
+
+      const sorted = [...modules].sort((a, b) => {
+        if (a.isMain) return 1;
+        if (b.isMain) return -1;
+        return (b.imageSize || 0) - (a.imageSize || 0);
+      });
+
+      const maxSize = Math.max(1, ...sorted.map(m => m.imageSize || 0));
+      const colorById = {};
+
+      barsEl.innerHTML = sorted.map((m, i) => {
+        const id = m.id ?? m.baseAddress ?? i;
+        const rawName = m.name || m.path || '?';
+        const safeName = this._esc(rawName).trim();
+        const initial = safeName.charAt(0).toUpperCase() || '?';
+        const rest = safeName.slice(1);
+        const sizeText = m.imageSize ? `${(m.imageSize / 1024 / 1024).toFixed(1)} MB` : '';
+        return `<span class="hm-module-bar-wrap">
+          <button class="hm-module-bar">
+            <span class="hm-module-bar-label">
+              <span class="hm-label-initial">${initial}</span><span class="hm-label-rest">${rest}</span>
+            </span>
+            <span class="hm-module-bar-size">${sizeText || '?'}</span>
+            <svg class="hm-label-initial-svg" viewBox="0 0 100 100" preserveAspectRatio="xMidYMid meet" aria-hidden="true">
+              <text x="50" y="50" text-anchor="middle" dominant-baseline="central">${initial}</text>
+            </svg>
+          </button>
+        </span>`;
+      }).join('');
+
+      this._layoutMosaic(barsEl, sorted, maxSize);
+
+      barsEl.querySelectorAll('.hm-module-bar').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const addr = btn.dataset.modAddr;
+          if (addr) {
+            this._openModuleInMemoryLayout(addr);
+          } else {
+            this.setActiveTab('memorylayout');
+          }
+        });
+      });
+    }
+
+    _layoutMosaic(container, modules, maxSize) {
+      const rect = container.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) {
+        requestAnimationFrame(() => this._layoutMosaic(container, modules, maxSize));
+        return;
+      }
+
+      const MODULE_COLORS = [
+        '#4ec9b0', '#dcdcaa', '#9cdcfe', '#ce9178', '#c586c0',
+        '#4fc1ff', '#b5cea8', '#f44747',
+      ];
+
+      const colorById = {};
+      const data = {
+        children: modules.map((m, i) => {
+          const id = m.id ?? m.baseAddress ?? i;
+          if (!colorById[id]) colorById[id] = MODULE_COLORS[Object.keys(colorById).length % MODULE_COLORS.length];
+          const addr = m.baseAddress != null ? '0x' + BigInt(m.baseAddress).toString(16).toUpperCase() : '';
+          const sizeText = m.imageSize ? `${(m.imageSize / 1024 / 1024).toFixed(1)} MB` : '';
+          return {
+            name: m.name || m.path || '?',
+            value: m.imageSize || 1,
+            color: colorById[id],
+            isMain: !!m.isMain,
+            index: i,
+            addr,
+            sizeText,
+            path: m.path || '',
+          };
+        }),
+      };
+
+      const root = hierarchy(data).sum(d => d.value).sort((a, b) => b.value - a.value);
+      const layout = treemap()
+        .tile(treemapSquarify)
+        .size([rect.width, rect.height])
+        .padding(1);
+      layout(root);
+
+      root.leaves().forEach(leaf => {
+        const wrap = container.children[leaf.data.index];
+        if (!wrap) return;
+        const w = leaf.x1 - leaf.x0;
+        const h = leaf.y1 - leaf.y0;
+        wrap.style.left = leaf.x0 + 'px';
+        wrap.style.top = leaf.y0 + 'px';
+        wrap.style.width = w + 'px';
+        wrap.style.height = h + 'px';
+        const sizeMetric = Math.sqrt(w * h);
+        const labelFs = Math.max(8, Math.min(18, Math.floor(sizeMetric / 3.5)));
+        const sizeFs = Math.max(6, Math.min(13, Math.floor(sizeMetric / 5)));
+        const initialFs = Math.max(14, Math.min(26, Math.floor(sizeMetric / 2.5)));
+        wrap.style.setProperty('--tile-fs-label', labelFs + 'px');
+        wrap.style.setProperty('--tile-fs-size', sizeFs + 'px');
+        wrap.style.setProperty('--tile-fs-initial', initialFs + 'px');
+
+        const btn = wrap.querySelector('.hm-module-bar');
+        if (!btn) return;
+        btn.style.background = leaf.data.color;
+        btn.style.width = '100%';
+        btn.style.height = '100%';
+        if (!leaf.data.isMain) {
+          btn.style.border = '1px solid rgba(255,255,255,0.08)';
+        }
+        if (leaf.data.isMain) btn.classList.add('hm-module-bar-main');
+
+        btn.dataset.modName = leaf.data.name;
+        btn.dataset.modAddr = leaf.data.addr;
+        btn.dataset.modSize = leaf.data.sizeText;
+        btn.dataset.modPath = leaf.data.path;
+
+        btn.addEventListener('mouseenter', (e) => {
+          let tip = document.getElementById('hm-module-tooltip');
+          if (!tip) {
+            tip = document.createElement('div');
+            tip.id = 'hm-module-tooltip';
+            tip.className = 'hm-tooltip';
+            document.getElementById('app').appendChild(tip);
+          }
+          const d = btn.dataset;
+          const lines = [d.modName];
+          if (d.modAddr) lines.push(d.modAddr);
+          if (d.modSize) lines.push(d.modSize);
+          if (d.modPath) lines.push(d.modPath);
+          tip.innerHTML = lines.map(l => `<div class="hm-tooltip-row">${this._esc(l)}</div>`).join('');
+          tip.style.display = 'block';
+          const r = btn.getBoundingClientRect();
+          tip.style.left = r.left + 'px';
+          tip.style.top = (r.bottom + 4) + 'px';
+        });
+        btn.addEventListener('mouseleave', () => {
+          const tip = document.getElementById('hm-module-tooltip');
+          if (tip) tip.style.display = 'none';
+        });
+      });
+    }
+
+    _esc(value) {
+      return escapeHtml(value);
+    }
+
+    _toHex(value) {
+      try {
+        return BigInt(String(value ?? '0')).toString(16).toUpperCase();
+      } catch {
+        return '0';
       }
     }
 
@@ -250,15 +846,29 @@ export default class App {
       const normalizedAddress = this.toDisplayAddress(address);
       this.state.selectedPeImageBase = normalizedAddress;
       this.setActiveTab('pe');
+      // Record the PE navigation as a single step. The address is captured
+      // so replay can restore both the tab and the selected module.
+      this._recordUserAction('module-click',
+        { address: normalizedAddress, target: 'pe' },
+        `Module → ${normalizedAddress} (PE)`);
     }
 
-    _openMemAccessRange(startAddrHex, endAddrHex, mode = 'R') {
-      // Clamp to 32-byte max range
+    _openModuleInMemoryLayout(addrHex) {
+      if (this.memoryLayoutView) {
+        this.memoryLayoutView.focusModule(addrHex);
+      }
+      this.setActiveTab('memorylayout');
+      this._recordUserAction('module-click',
+        { address: addrHex }, `Module → ${addrHex}`);
+    }
+
+    _openMemAccessRange(startAddrHex, endAddrHex, mode = 'R', { record = true } = {}) {
+      // Clamp to 4-byte max range
       try {
         const start = BigInt(startAddrHex);
         const end = BigInt(endAddrHex);
-        if (end - start > 0x20n) {
-          endAddrHex = '0x' + (start + 0x20n).toString(16);
+        if (end - start > 0x4n) {
+          endAddrHex = '0x' + (start + 0x4n).toString(16);
         }
       } catch { /* keep original values if parse fails */ }
 
@@ -267,6 +877,11 @@ export default class App {
       requestAnimationFrame(() => {
         this.memaccessView?.acceptPrefill(startAddrHex, endAddrHex, mode);
       });
+      if (record) {
+        this._recordUserAction('mem-access',
+          { startAddr: startAddrHex, endAddr: endAddrHex, mode },
+          `Mem-access ${mode} ${startAddrHex}–${endAddrHex}`);
+      }
     }
 
     async _openPosition(major, minor, threadId) {
@@ -274,6 +889,9 @@ export default class App {
       // Wait briefly for the tab switch to render the component
       await new Promise(r => requestAnimationFrame(r));
       this.positionView?.load(major, minor, threadId);
+      this._recordUserAction('position-open',
+        { major, minor, threadId },
+        `Position → ${this._toHex(major)}:${this._toHex(minor)}`);
     }
 
     async _fetchThreads() {
@@ -288,9 +906,31 @@ export default class App {
             this.timeline.setActiveThreadId(this.state.activeThreadId);
           }
         }
+        this.positionView?.setThreads(threads);
+        this.homeView?.setThreads(threads, this.state.activeThreadId);
+        this.homeRightDock?.setThreads(threads);
+        this.homeRightDock?.setActiveThreadId(this.state.activeThreadId);
+        this._renderTimelineThreadsMeta();
       } catch (err) {
         this.notificationBar.show(`Thread data unavailable: ${err.message}`, 'warning');
       }
+    }
+
+    _renderTimelineThreadsMeta() {
+      const metaEl = document.getElementById('hm-timeline-threads-meta');
+      if (!metaEl) return;
+      const threads = this.state.threads ?? [];
+      if (!threads.length) {
+        metaEl.textContent = '';
+        return;
+      }
+      const active = threads.find(t => t.threadId === this.state.activeThreadId) ?? threads[0];
+      const sym = active?.procSymbol?.name ? this._esc(active.procSymbol.name).split('!').pop() : null;
+      const tid = active?.threadId != null ? `TID ${active.threadId}` : null;
+      const parts = [`${threads.length} thread${threads.length === 1 ? '' : 's'}`];
+      if (tid) parts.push(tid);
+      if (sym) parts.push(sym);
+      metaEl.textContent = parts.join(' · ');
     }
 
     async _fetchThreadLifetimes() {
@@ -314,6 +954,9 @@ export default class App {
       } catch {
         this._threadLifetimes = new Map();
       }
+      this.positionView?.setThreadLifetimes(this._threadLifetimes);
+      this.homeView?.setThreadLifetimes(this._threadLifetimes);
+      this.homeRightDock?.setThreadLifetimes(this._threadLifetimes);
     }
 
     async _fetchEnvironment() {
@@ -432,9 +1075,6 @@ export default class App {
         this.state.timeBounds.last.minor,
       );
     }
-    if (this.state.modules.length > 0) {
-      this.timeline.setModules(this.state.modules);
-    }
     if (this.state.threads.length > 0) {
       this.timeline.setThreads(this.state.threads);
       if (this.state.activeThreadId == null) {
@@ -446,7 +1086,15 @@ export default class App {
     }
     this.timeline.onThreadSelect = (threadId) => {
       this.state.activeThreadId = threadId;
+      this._renderTimelineThreadsMeta();
       this.handleTimeCommit(this.state.currentTime);
+      this._recordUserAction('thread-select',
+        { threadId }, `Thread → ${threadId}`);
+    };
+    this.timeline.onThreadActivate = (threadId) => {
+      this.state.activeThreadId = threadId;
+      this.flamegraphView?.clear();
+      this.setActiveTab('flamegraph');
     };
     this.timeline.onTimeChange = (time) => this.handleTimePreview(time);
     this.timeline.onTimeCommit = (time) => this.handleTimeCommit(time);
@@ -469,8 +1117,12 @@ export default class App {
     this.controls.onStep = (direction) => this.stepTime(direction);
     this.controls.onZoom = (direction) => this.handleZoomControl(direction);
     this.controls.onViewToggle = (view, enabled) => this.handleViewToggle(view, enabled);
+    this.controls.onReplayKey = (action) => {
+      if (action === 'advance') this._player?.advance();
+      else if (action === 'retreat') this._player?.retreat();
+    };
 
-      // Memory page view (DOM text panel in right dock)
+      // Memory page view (text list in right dock)
       const pageContainer = document.getElementById('page-canvas');
       if (pageContainer) {
         this.memoryPageView = new MemoryPageView(pageContainer);
@@ -479,13 +1131,24 @@ export default class App {
     const commandContainer = document.getElementById('command-workspace');
     if (commandContainer) {
       this.commandConsole = new CommandConsole(commandContainer);
-      this.commandConsole.onExecute = (command) => this.executeWindbgCommand(command);
+      this.commandConsole.onExecute = async (command) => {
+        const result = await this.executeWindbgCommand(command);
+        this._recordUserAction('command',
+          { commandText: command }, `Command: ${command.substring(0, 60)}`);
+        return result;
+      };
     }
 
     const functionContainer = document.getElementById('function-workspace');
     if (functionContainer) {
       this.functionCallBrowser = new FunctionCallBrowser(functionContainer);
-      this.functionCallBrowser.onSearch = (target) => this.searchFunctionCalls(target);
+      this.functionCallBrowser.onSearch = async (target) => {
+        const result = await this.searchFunctionCalls(target);
+        this._recordUserAction('search',
+          { searchQuery: target, category: 'function-calls' },
+          `Function-call search: "${target}"`);
+        return result;
+      };
       this.functionCallBrowser.onEventSelect = (event) => this.jumpToFunctionCallEvent(event);
       this.functionCallBrowser.onJumpToEvent = (event) => this.jumpToFunctionCallEvent(event);
       this.functionCallBrowser.onSyncEvents = (events) => this.syncFunctionEventsToTimeline(events);
@@ -531,7 +1194,13 @@ export default class App {
     const stringsContainer = document.getElementById('strings-workspace');
     if (stringsContainer) {
       this.stringsView = new StringsView(stringsContainer);
-      this.stringsView.onSearch = async ({ query, limit }) => this._searchStrings(query, limit);
+      this.stringsView.onSearch = async ({ query, limit }) => {
+        const result = await this._searchStrings(query, limit);
+        this._recordUserAction('search',
+          { searchQuery: query, category: 'strings' },
+          `String search: "${query}"`);
+        return result;
+      };
       this.stringsView.onViewSvg = (address) => this._openMemoryLayoutPageSvg(address);
       this.stringsView.setDisconnected();
     }
@@ -539,8 +1208,19 @@ export default class App {
     const memaccessContainer = document.getElementById('memaccess-workspace');
     if (memaccessContainer) {
       this.memaccessView = new MemAccessView(memaccessContainer);
-      this.memaccessView.onSearch = async (params) =>
-        this._searchMemAccess(params);
+      this.memaccessView.onSearch = async (params) => {
+        const result = await this._searchMemAccess(params);
+        this._recordUserAction('mem-access',
+          {
+            startAddr: params.startAddr,
+            endAddr: params.endAddr,
+            mode: params.mode,
+            timeStartPct: params.timeStartPct,
+            timeEndPct: params.timeEndPct,
+          },
+          `Mem-access ${params.mode} ${params.startAddr}–${params.endAddr} [${params.timeStartPct}–${params.timeEndPct}%]`);
+        return result;
+      };
       this.memaccessView.onClickPosition = (major, minor, threadId) =>
         this._openPosition(major, minor, threadId);
       this.memaccessView.setDisconnected();
@@ -550,13 +1230,21 @@ export default class App {
     if (flamegraphContainer) {
       this.flamegraphView = new FlameGraphView(flamegraphContainer);
       this.flamegraphView.onGetTraceBounds = () => this.state.timeBounds;
-      this.flamegraphView.onGetThreads = () => this.state.threads;
-      this.flamegraphView.onGetThreadLifetimes = () => this._threadLifetimes;
+      this.flamegraphView.onGetThreads = () =>
+        this.state.threads.filter(thread => thread.threadId === this.state.activeThreadId);
+          this.flamegraphView.onGetThreadLifetimes = () => this._threadLifetimes;
+          this.positionView?.setThreadLifetimes(this._threadLifetimes);
+      this.homeView?.setThreadLifetimes(this._threadLifetimes);
+      this.homeRightDock?.setThreadLifetimes(this._threadLifetimes);
       this.flamegraphView.onGetActiveThreadId = () => this.state.activeThreadId;
       this.flamegraphView.onFetchCallstacks = async ({ positions, threadId }) =>
         this._fetchCallstacksAtPositions(positions, threadId);
-      this.flamegraphView.onClickFrame = (start, end, mode) =>
-        this._openMemAccessRange(start, end, mode);
+      this.flamegraphView.onClickFrame = (start, end, mode) => {
+        this._recordUserAction('flamegraph',
+          { start, end, mode },
+          'Flame Graph');
+        this._openMemAccessRange(start, end, mode, { record: false });
+      };
       this.flamegraphView.setDisconnected();
     }
 
@@ -564,6 +1252,8 @@ export default class App {
     if (queueContainer) {
       this.queueView = new QueueView(queueContainer);
       this.queueView.onGetState = () => this.apiClient.dumpQueueState();
+      this.queueView.onExport = () => this._exportStoryline();
+      this.queueView.onLoadStoryline = (archive) => this.loadStorylineArchive(archive);
       this.queueView.setDisconnected();
     }
 
@@ -580,14 +1270,51 @@ export default class App {
           { major: String(major), minor: Number(minor) });
         return data?.registers ?? {};
       };
-      this.positionView.onFetchStackSvg = async ({ major, minor, threadId, rsp }) => {
-        const dark = this.getPageSvgTheme() === 'dark';
-        return await this.apiClient.getPageSvg({
+      this.positionView.onFetchPageRender = async ({ major, minor, threadId, address }) => {
+        const sectionPermission = this.getSectionPermissionForAddress(address);
+        const isCode = sectionPermission.includes('x');
+        const fn = isCode ? this.apiClient.getPageRenderCode : this.apiClient.getPageRenderData;
+        const data = this._attachSectionPermission(await fn.call(this.apiClient, {
           major: String(major), minor: Number(minor),
-          threadId, address: String(rsp), dark,
-        });
+          threadId, address: String(address),
+        }), address);
+        return { data, isCode, sectionPermission: sectionPermission || 'none' };
       };
+      this.positionView.onCheckExecutable = (pageAddr) => {
+        return this.isCodeAddress(pageAddr);
+      };
+      this.positionView.setThreads(this.state.threads);
+      this.positionView.setTraceBounds(this.state.timeBounds);
+      this.positionView.setThreadLifetimes(this._threadLifetimes);
       this.positionView.setDisconnected();
+    }
+
+    const homeContainer = document.getElementById('home-workspace');
+    if (homeContainer) {
+      this.homeView = new HomeView(homeContainer);
+      this.homeView.onNavigate = (tab) => this.setActiveTab(tab);
+      this.homeView.setDisconnected();
+    }
+
+    // Home tab right-dock: Modules panel + Thread Detail panel.
+    // Both live inside #right-dock under #connection-panel and become visible
+    // when the Home (or Timeline-aliased Home) tab is active. Visibility is
+    // owned by CSS via [data-active-tab] selectors.
+    const hrdModsEl    = document.getElementById('home-rightdock-modules');
+    const hrdThreadEl  = document.getElementById('home-rightdock-thread');
+    if (hrdModsEl && hrdThreadEl) {
+      this.homeRightDock = new HomeRightDock(hrdModsEl, hrdThreadEl);
+      this.homeRightDock.onModuleClick = (mod) => {
+        const addr = mod?.baseAddress;
+        if (addr != null) this._openModuleInMemoryLayout('0x' + BigInt(addr).toString(16));
+        else this.setActiveTab('memorylayout');
+      };
+      this.homeRightDock.onThreadClick = (tid) => {
+        this.state.activeThreadId = tid;
+        this.timeline?.setActiveThreadId(tid);
+        this._renderTimelineThreadsMeta();
+        this.homeRightDock.setActiveThreadId(tid);
+      };
     }
 
     const pageSvgContainer = document.getElementById('pagesvg-workspace');
@@ -595,6 +1322,9 @@ export default class App {
       this.pageSvgView = new MemoryPageSvgView(pageSvgContainer);
       this.pageSvgView.onNavigate = (address) => this._navigatePageSvg(address);
       this.pageSvgView.onClickAnnotationAddr = (address) => this._navigatePageSvg(address);
+      this.pageSvgView.onCheckExecutable = (pageAddr) => {
+        return this.isCodeAddress(pageAddr);
+      };
       this.pageSvgView.setDisconnected();
     }
 
@@ -614,9 +1344,18 @@ export default class App {
     const appRoot = document.getElementById('app');
     const tabButtons = document.querySelectorAll('[data-tab-target]');
 
+    // Disable all tabs except Home until data is loaded
+    this._tabsReady = false;
     tabButtons.forEach((button) => {
+      if (button.dataset.tabTarget !== 'timeline') {
+        button.disabled = true;
+      }
       button.addEventListener('click', () => {
-        this.setActiveTab(button.dataset.tabTarget);
+        if (button.disabled) return;
+        const target = button.dataset.tabTarget;
+        this.setActiveTab(target);
+        this._recordUserAction('tab-switch',
+          { tabTarget: target }, `Tab → "${target}"`);
       });
     });
 
@@ -628,8 +1367,8 @@ export default class App {
   }
 
   setActiveTab(tabName) {
-    const validTabs = ['timeline', 'command', 'function', 'page', 'memorylayout', 'environment', 'model', 'pe', 'strings', 'memaccess', 'flamegraph', 'queue', 'position'];
-    const nextTab = validTabs.includes(tabName) ? tabName : 'timeline';
+    const validTabs = ['home', 'timeline', 'command', 'function', 'page', 'memorylayout', 'environment', 'model', 'pe', 'strings', 'memaccess', 'flamegraph', 'queue', 'position'];
+    const nextTab = validTabs.includes(tabName) ? (tabName === 'home' ? 'timeline' : tabName) : 'timeline';
     this.state.activeTab = nextTab;
 
     // Cancel in-flight requests when switching away from flamegraph to avoid
@@ -662,9 +1401,20 @@ export default class App {
     this.queueView?.setActive(nextTab === 'queue');
     this.positionView?.setActive(nextTab === 'position');
     this.pageSvgView?.setActive(nextTab === 'page');
+    // Home tab right-dock panels are visible on both Home (when de-aliased)
+    // and Timeline (currently the Home alias). Re-layout the treemap on
+    // activation so tiles fit the now-visible container.
+    this.homeRightDock?.setActive(nextTab === 'home' || nextTab === 'timeline');
 
     if (nextTab === 'page') {
       this._loadPageSvgView();
+    }
+    if (nextTab === 'timeline') {
+      if (this.timeline) {
+        const innerH = window.innerHeight;
+        const offset = Math.max(0, innerH * 0.5 - 18 + 32);
+        this.timeline.setThreadsTopOffset(offset);
+      }
     }
     if (nextTab === 'memorylayout') {
       this._fetchMemoryLayout();
@@ -751,6 +1501,9 @@ export default class App {
     this.updateRegistersAtTime(this.state.currentTime, positionOverride);
     this.updateCallstackAtTime(this.state.currentTime, positionOverride);
     this.updatePageAtTime(this.state.currentTime, positionOverride);
+    // Timeline seek is no longer recorded as its own step. The seek's
+    // API responses (registers, callstack, page render) are absorbed into
+    // the recording buffer and become part of the next user action's step.
   }
 
   getCurrentTracePosition(positionOverride = null) {
@@ -795,12 +1548,23 @@ export default class App {
     if (!this.state.traceInfo?.available || !this.memoryPageView) return;
     try {
       const position = this.getCurrentTracePosition(positionOverride);
-      const pageData = await this.dataManager.fetchPage(
-        Math.floor(time),
-        this.state.activeThreadId,
-        position,
-      );
-      this.memoryPageView.setData(pageData);
+      const major = position?.major;
+      const minor = position?.minor;
+      // Classification must always use a real memory address — not a trace
+      // position coordinate.  The backend renders the page at RSP, so use the
+      // latest RSP value to decide code vs. data.  If RSP is not yet available
+      // (first frame) default to data.
+      const rsp = String(this.latestRegisters?.rsp ?? '').trim();
+      const sectionPermission = rsp ? this.getSectionPermissionForAddress(rsp) : '';
+      const isCode = sectionPermission.includes('x');
+      const fn = isCode ? this.apiClient.getPageRenderCode : this.apiClient.getPageRenderData;
+      const data = this._attachSectionPermission(await fn.call(this.apiClient, {
+        major, minor,
+        threadId: this.state.activeThreadId,
+      }), rsp);
+      this.memoryPageView.setData(data, isCode);
+      const debugEl = document.getElementById('page-debug-meta');
+      if (debugEl) debugEl.textContent = `PE perm: ${data?.sectionPermission || 'none'}`;
     } catch {
       // page route may not be available on all backends
     }
@@ -832,13 +1596,19 @@ export default class App {
     try {
       const position = this.getCurrentTracePosition();
       const requestedAddress = this.resolvePageRequestAddress('');
-      const data = await this.apiClient.getPageRender({
+      // requestedAddress is already a real memory address (RSP or selected
+      // address) — feed it directly to the central classifier.  Without an
+      // address (empty RSP, no selection) default to data.
+      const sectionPermission = requestedAddress ? this.getSectionPermissionForAddress(requestedAddress) : '';
+      const isCode = sectionPermission.includes('x');
+      const fn = isCode ? this.apiClient.getPageRenderCode : this.apiClient.getPageRenderData;
+      const data = this._attachSectionPermission(await fn.call(this.apiClient, {
         major: position?.major,
         minor: position?.minor,
         threadId: this.state.activeThreadId,
         address: requestedAddress || undefined,
-      });
-      this.pageSvgView.setData(data);
+      }), requestedAddress);
+      this.pageSvgView.setData(data, isCode);
     } catch (err) {
       this.notificationBar?.show(`Page render: ${err.message}`, 'error');
     }
@@ -848,16 +1618,21 @@ export default class App {
     if (!this.pageSvgView) return;
     try {
       const position = this.getCurrentTracePosition();
-      const data = await this.apiClient.getPageRender({
+      const sectionPermission = this.getSectionPermissionForAddress(address);
+      const isCode = sectionPermission.includes('x');
+      const fn = isCode ? this.apiClient.getPageRenderCode : this.apiClient.getPageRenderData;
+      const data = this._attachSectionPermission(await fn.call(this.apiClient, {
         major: position?.major,
         minor: position?.minor,
         threadId: this.state.activeThreadId,
         address,
-      });
-      this.pageSvgView.setData(data);
+      }), address);
+      this.pageSvgView.setData(data, isCode);
     } catch (err) {
       this.notificationBar?.show(`Page render: ${err.message}`, 'error');
     }
+    this._recordUserAction('page-navigate',
+      { address }, `Page → ${this.toDisplayAddress(address)}`);
   }
 
   getPageSvgTheme() {
@@ -1018,18 +1793,20 @@ export default class App {
     this.state.selectedAddress = address;
     this.updateInfoPanel();
     this.controls.updateHexDump(address, this.state.memoryData);
+    this._recordUserAction('address-click',
+      { address }, `Address → ${this.toDisplayAddress(address)}`);
   }
 
   handleZoomControl(direction) {
     if (direction === 'in') {
       this.viewport.zoom(1.5, this.viewport.width / 2, this.viewport.height / 2);
-      this.state.zoomLevel = Math.min(4, this.state.zoomLevel + 1);
+      this.state.zoomLevel = Math.min(MAX_ZOOM_LEVEL, this.state.zoomLevel + 1);
     } else if (direction === 'out') {
       this.viewport.zoom(0.67, this.viewport.width / 2, this.viewport.height / 2);
-      this.state.zoomLevel = Math.max(0, this.state.zoomLevel - 1);
+      this.state.zoomLevel = Math.max(MIN_ZOOM_LEVEL, this.state.zoomLevel - 1);
     } else if (direction === 'reset') {
       this.viewport.resetCamera();
-      this.state.zoomLevel = 0;
+      this.state.zoomLevel = MIN_ZOOM_LEVEL;
     }
 
     this.updateInfoPanel();
@@ -1086,6 +1863,7 @@ export default class App {
 
     if (Number.isFinite(threadId) && this.timeline?.setActiveThreadId(threadId)) {
       this.state.activeThreadId = threadId;
+      this._renderTimelineThreadsMeta();
     }
 
     if (normalizedTime != null) {
@@ -1153,7 +1931,9 @@ export default class App {
       const pos = this.state.currentPosition;
       if (pos?.major != null) {
         const minor = Number.isFinite(Number(pos.minor)) ? Number(pos.minor) : 0;
-        positionEl.textContent = `${pos.major}:${minor}`;
+        const majHex = BigInt(pos.major).toString(16).toUpperCase();
+        const minHex = minor.toString(16).toUpperCase();
+        positionEl.textContent = `${majHex}:${minHex}`;
       } else {
         positionEl.textContent = '--:--';
       }
@@ -1170,6 +1950,18 @@ export default class App {
     if (spEl) {
       spEl.textContent = this.latestRegisters?.rsp ?? '--';
     }
+  }
+
+  _exportStoryline() {
+    if (!this._recorder) return;
+    const archive = this._recorder.downloadArchive(
+      this.state.traceInfo,
+      this._recorder._name,
+    );
+    this.notificationBar.show(
+      `Storyline exported: ${archive.stepCount} steps, ${archive.requestCount} requests`,
+      'info',
+    );
   }
 
   handleResize() {

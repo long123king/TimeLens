@@ -1,3 +1,5 @@
+import { escapeHtml } from '../utils/Formatters.js';
+
 const DEFAULT_ROOTS = [
   'Debugger',
   'Debugger.Sessions',
@@ -106,7 +108,7 @@ export default class ModelView {
     this._container.innerHTML = [
       '<div class="model-toolbar">',
       '  <div class="model-title">Model Explorer</div>',
-      '  <div class="model-subtitle">Browse model paths and invoke methods: path.to.Method(arg1, \"arg2\")</div>',
+      '  <div class="model-subtitle">Browse model paths and invoke methods: path.to.Method(arg1, "arg2")</div>',
       '  <div class="model-toolbar-right">',
       '    <span id="model-loading" class="model-loading" style="display:none"><span class="spinner"></span> Loading...</span>',
       '    <button id="model-refresh" class="model-btn" type="button">↻ Refresh</button>',
@@ -399,13 +401,13 @@ export default class ModelView {
 
   _formatValue(value) {
     const text = String(value ?? '');
-    const parts = text.split(/(0x[0-9a-fA-F]+|@[A-Za-z_$][\w.$\[\]]*|\b(?:true|false|null|undefined)\b|\b\d+\b)/g);
+    const parts = text.split(/(0x[0-9a-fA-F]+|@[A-Za-z_$][\w.$[\]]*|\b(?:true|false|null|undefined)\b|\b\d+\b)/g);
     return parts.map((part) => {
       if (!part) return '';
       if (/^0x[0-9a-fA-F]+$/.test(part)) {
         return `<span class="model-token model-token-address">${this._esc(part)}</span>`;
       }
-      if (/^@[A-Za-z_$][\w.$\[\]]*$/.test(part)) {
+      if (/^@[A-Za-z_$][\w.$[\]]*$/.test(part)) {
         return `<span class="model-token model-token-symbol">${this._esc(part)}</span>`;
       }
       if (/^(true|false|null|undefined)$/.test(part)) {
@@ -423,10 +425,6 @@ export default class ModelView {
   }
 
   _esc(value) {
-    return String(value)
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+    return escapeHtml(value);
   }
 }

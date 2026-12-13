@@ -1,3 +1,5 @@
+import { escapeHtml } from '../utils/Formatters.js';
+
 export default class PeView {
   constructor(container) {
     this._container = container;
@@ -443,10 +445,6 @@ export default class PeView {
   }
 
   _esc(value) {
-    return String(value)
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+    return escapeHtml(value);
   }
 }

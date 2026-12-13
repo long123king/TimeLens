@@ -1,3 +1,5 @@
+import { escapeHtml } from '../utils/Formatters.js';
+
 /**
  * FlameGraphView — Thread-aware row-by-row flame graph.
  *
@@ -59,6 +61,10 @@ export default class FlameGraphView {
   setDisconnected() {
     this._threadTrees = new Map();
     this._renderPlaceholder('◎', 'Not connected to a debug session.');
+  }
+
+  clear() {
+    this._threadTrees.clear();
   }
 
   // ---- Position computation -----------------------------------------------
@@ -767,13 +773,21 @@ export default class FlameGraphView {
       g.appendChild(rect);
 
       if (width > 30) {
+        const displayName = width > 60 ? node.name : (node.name.split('!').pop() || node.name);
+        const textPadding = 4;
+        const charWidth = 5.5;
+        const maxChars = Math.max(1, Math.floor((width - textPadding) / charWidth));
+        const truncated = displayName.length > maxChars
+          ? displayName.substring(0, maxChars - 1) + '\u2026'
+          : displayName;
+
         const text = this._svgNS('text');
         text.setAttribute('x', String(xOffset + 2));
         text.setAttribute('y', String(y + ROW_HEIGHT / 2 + 3));
         text.setAttribute('fill', '#fff');
         text.setAttribute('font-size', String(FONT_SIZE));
         text.setAttribute('font-family', 'Consolas, monospace');
-        text.textContent = width > 60 ? node.name : node.name.split('!').pop() || node.name;
+        text.textContent = truncated;
         g.appendChild(text);
       }
     }
@@ -861,6 +875,6 @@ export default class FlameGraphView {
   }
 
   _esc(value) {
-    return String(value).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    return escapeHtml(value);
   }
 }
