@@ -288,16 +288,113 @@ export function compactDepth(node, totalWidth, totalCount, minBoxWidth = DEFAULT
   return maxChildDepth;
 }
 
-export function colorForName(name) {
+/**
+ * Calm depth-ramp color. Returns `hsl(h, s%, l%)` interpolated between a
+ * deep teal-green (root / outermost caller) and a warm amber (leaf /
+ * innermost frame). One continuous gradient across the tree — no hash
+ * noise, no per-depth hue shift that creates adjacent-near-identical
+ * bands. The visual rhythm is "cool ancestor, warm leaf" — the classic
+ * flame-graph convention, but using TimeLens's dark-green palette.
+ *
+ * `depth` is the row index (0 = synthetic root, 1 = outermost caller,
+ * increasing toward the leaf). `maxDepth` is the maximum depth actually
+ * drawn. The synthetic-root slot at depth=0 always lands on the
+ * deepest teal — this gives the bottom-most rendered row (depth=1) a
+ * very-slightly-warmer teal that's still clearly cool, anchoring the
+ * tree visually.
+ *
+ * The ramp is hand-tuned HSL stops. Values are deliberately muted
+ * (saturation ≤ 60%, lightness ≤ 75%) so adjacent rows never clash and
+ * the whole tree reads as one calm gradient.
+ */
+export function colorAtDepth(depth, maxDepth) {
+  // Stops (depth → HSL). `t` is normalized depth (0..1).
+  // depth=0, t=0   → deep teal-green (cool ancestor)
+  // depth=N, t=1   → warm amber (leaf frame)
+  // Both endpoints chosen to sit comfortably on the #0d1810 canvas.
+  const t = maxDepth > 0 ? Math.max(0, Math.min(1, depth / maxDepth)) : 0;
+  // HSL stops — hand-tuned for the dark-green TimeLens theme.
+  const stops = [
+    { t: 0.00, h: 145, s: 28, l: 30 },  // #2f5942-ish deep teal
+    { t: 0.40, h: 100, s: 32, l: 42 },  // #4e7a3f-ish forest
+    { t: 0.70, h:  68, s: 45, l: 52 },  // #93a557-ish lime
+    { t: 1.00, h:  40, s: 75, l: 62 },  // #f0c060-ish amber
+  ];
+  // Find the bracketing stops and lerp.
+  let lo = stops[0], hi = stops[stops.length - 1];
+  for (let i = 0; i < stops.length - 1; i++) {
+    if (t >= stops[i].t && t <= stops[i + 1].t) {
+      lo = stops[i]; hi = stops[i + 1];
+      break;
+    }
+  }
+  const span = hi.t - lo.t;
+  const k = span > 0 ? (t - lo.t) / span : 0;
+  const h = lo.h + (hi.h - lo.h) * k;
+  const s = lo.s + (hi.s - lo.s) * k;
+  const l = lo.l + (hi.l - lo.l) * k;
+  return `hsl(${h.toFixed(1)},${s.toFixed(1)}%,${l.toFixed(1)}%)`;
+}
+
+/**
+ * Stroke color paired with `colorAtDepth`. 0.5 px lighter shade of the
+ * fill, gives adjacent rects a subtle separator without the harsh dark
+ * stroke of the previous scheme. Hover-only — the static stroke is
+ * always this soft contrast color.
+ */
+export function strokeAtDepth(depth, maxDepth) {
+  const t = maxDepth > 0 ? Math.max(0, Math.min(1, depth / maxDepth)) : 0;
+  // Slightly lighter than the fill — bump lightness by ~8%, lower
+  // saturation slightly so the stroke reads as a soft highlight rather
+  // than a sharp outline.
+  const stops = [
+    { t: 0.00, h: 145, s: 22, l: 38 },
+    { t: 0.40, h: 100, s: 26, l: 50 },
+    { t: 0.70, h:  68, s: 38, l: 60 },
+    { t: 1.00, h:  40, s: 65, l: 70 },
+  ];
+  let lo = stops[0], hi = stops[stops.length - 1];
+  for (let i = 0; i < stops.length - 1; i++) {
+    if (t >= stops[i].t && t <= stops[i + 1].t) {
+      lo = stops[i]; hi = stops[i + 1];
+      break;
+    }
+  }
+  const span = hi.t - lo.t;
+  const k = span > 0 ? (t - lo.t) / span : 0;
+  const h = lo.h + (hi.h - lo.h) * k;
+  const s = lo.s + (hi.s - lo.s) * k;
+  const l = lo.l + (hi.l - lo.l) * k;
+  return `hsl(${h.toFixed(1)},${s.toFixed(1)}%,${l.toFixed(1)}%)`;
+}
+
+/**
+ * Back-compat shim. The old `colorForName(name, intensity, depthShift)`
+ * signature is still used by `FlameGraphView` (multi-thread). Forward
+ * to the new depth-ramp using a hash-derived `depth` so the multi-thread
+ * view still gets per-name color variation. New position-based callers
+ * should use `colorAtDepth(depth, maxDepth)` directly.
+ */
+export function colorForName(name, _intensity = null, _depthShift = 0) {
   let hash = 0;
   for (let i = 0; i < name.length; i++) {
     hash = name.charCodeAt(i) + ((hash << 5) - hash);
     hash = hash & hash;
   }
-  const h = Math.abs(hash) % 360;
-  const s = 50 + (Math.abs(hash) % 30);
-  const l = 30 + (Math.abs(hash >> 8) % 25);
-  return `hsl(${h},${s}%,${l}%)`;
+  // Map hash to a synthetic depth in [0, 12] for the multi-thread view.
+  // Caps at 12 so the gradient stays smooth (no extreme amber on hot frames).
+  const syntheticDepth = Math.abs(hash) % 13;
+  return colorAtDepth(syntheticDepth, 12);
+}
+
+/**
+ * Back-compat shim for `computeIntensityByName`. The position-flame
+ * renderer no longer calls it (coloring is depth-only). Multi-thread
+ * `FlameGraphView` doesn't call it either. Returning null lets existing
+ * callers' `?.get(...) ?? null` chains no-op cleanly.
+ */
+export function computeIntensityByName(_node) {
+  return null;
 }
 
 /**
@@ -393,10 +490,19 @@ function renderFlameNode(svg, node, depth, xOffset, width, totalCount, svgHeight
  * x range, so a node can have a wide rect with a narrow child inside it
  * (the child occupies the slice of the lifetime where it was actually sampled).
  *
- * Vertical: the root sits at the BOTTOM of the SVG (depth 0 -> y = svgHeight - rowHeight,
- * depth d -> y = svgHeight - (d+1) * rowHeight). When the tree is deeper than
- * what fits in svgHeight, rowHeight is auto-compressed (passed in via options)
- * so the bottom row stays glued to the bottom.
+ * Vertical: the root sits at the BOTTOM of the SVG (depth 1 — the first
+ * rendered level, just below the unrendered synthetic root at depth 0 — →
+ * y = svgHeight - rowHeight; depth d → y = svgHeight - d * rowHeight).
+ * The synthetic root reserves a row of vertical space but is never drawn,
+ * so pinning the rendered rows against `svgHeight` keeps the bottom-most
+ * frame flush with the canvas edge. When the tree is deeper than what
+ * fits in svgHeight, `maxDepthBand` caps emission and rows above the
+ * band become hidden placeholders.
+ *
+ * Coloring is a single calm depth-ramp (deep teal at root → warm amber
+ * at leaves), produced by `colorAtDepth(depth, maxDepth)` in this file.
+ * No per-name hashing, no heat overlay, no per-row hue shift — adjacent
+ * rows differ by a small smooth step instead of by random hue jumps.
  *
  *   svg        — existing SVG element (groups will be appended)
  *   node       — root of the tree (from buildPositionFlameTree)
@@ -412,6 +518,18 @@ export function renderPositionFlameRow(svg, node, svgWidth, svgHeight, options =
     maxDepth = null,
     totalCount = null,
     renderText = true,
+    // Visibility pre-pass: skip emitting <g> for nodes whose on-screen
+    // width would be below minScreenPx. svgWidth here equals the SVG
+    // attribute width (== hostWidth). 1 svg-unit = (svgWidth/vbW) screen-px,
+    // so we use `svgWidth / vbW` as the screen-px multiplier. Callers that
+    // don't track viewBox pass vbW = svgWidth (scale 1 — the default).
+    minScreenPx = 0,
+    vbW = svgWidth,
+    // Vertical slicing: only emit rows with depth in [minDepth, maxDepth].
+    // Out-of-band rows get a hidden <g> placeholder so click/hover context
+    // on still-rendered rows is preserved.
+    minDepth = 0,
+    maxDepthBand = null,
   } = options;
 
   const computedDepth = (() => {
@@ -425,20 +543,33 @@ export function renderPositionFlameRow(svg, node, svgWidth, svgHeight, options =
   })();
   const treeDepthMax = maxDepth ?? computedDepth;
   const total = totalCount ?? node.count ?? 1;
+  // Screen-px multiplier: at the current viewBox, 1 svg-unit = svgWidth/vbW.
+  const screenPxPerUnit = svgWidth / Math.max(1, vbW);
 
   renderPositionFlameNode(svg, node, 0, svgWidth, svgHeight, treeDepthMax, total, {
     rowHeight, fontSize, minBoxWidth, renderText,
+    minScreenPx, screenPxPerUnit,
+    minDepth, maxDepthBand,
   });
 }
 
 function renderPositionFlameNode(svg, node, depth, svgWidth, svgHeight, maxDepth, totalCount, opts, parentRange = null) {
-  const { rowHeight, fontSize, minBoxWidth, renderText } = opts;
-  const y = svgHeight - (depth + 1) * rowHeight;
+  const { rowHeight, fontSize, minBoxWidth, renderText,
+          minScreenPx, screenPxPerUnit, minDepth, maxDepthBand } = opts;
+  // Pin the bottom-most rendered row (depth=1, the first real row after the
+  // synthetic root at depth=0 which is never rendered) to y = svgHeight -
+  // rowHeight so the outermost caller sits flush against the bottom of the
+  // SVG. Previously this was `(depth + 1)` which left a one-row-tall empty
+  // strip below the bottom-most visible frame — the user reported "the
+  // bottom level is not visible" because the synthetic-root slot at depth=0
+  // took up a row of vertical space inside the SVG but emitted no rect.
+  const y = svgHeight - depth * rowHeight;
 
-  // Compute the resolved rect interval (in svgWidth units) for the current
-  // node, applying the same minBoxWidth + viewBox-edge clamps that the
-  // rect render uses. Returns null if the node does not render a rect
-  // (root, out-of-range depth, or width clamped to 0).
+  // Visibility pre-pass: compute the rect's on-screen width BEFORE deciding
+  // whether to emit a <g>. positionW × screenPxPerUnit = screen-px width.
+  // If that's below minScreenPx AND the rect's parent range is also out of
+  // view, skip the emit but still recurse — a wide descendant can be wider
+  // than its parent's visible slice (merged rectangles bridge gaps).
   const computeRange = () => {
     if (node.name === 'root' || depth < 0 || depth > maxDepth) return null;
     const positionW = (node.xEndFraction - node.xStartFraction) * svgWidth;
@@ -462,10 +593,34 @@ function renderPositionFlameNode(svg, node, depth, svgWidth, svgHeight, maxDepth
 
   const myRange = computeRange();
 
-  if (myRange) {
+  // Vertical slicing: emit a hidden placeholder for out-of-band rows so the
+  // tree's HTML structure (used by label overlay hit-tests) stays intact.
+  const inBand = (depth >= minDepth) && (maxDepthBand == null || depth <= maxDepthBand);
+
+  if (myRange && inBand) {
     const [x, xEnd] = myRange;
     const w = xEnd - x;
+    // Visibility pre-pass: when minScreenPx > 0 and the rect would render
+    // below that floor on screen, skip the <g> emission entirely. We still
+    // recurse into children (a wide descendant inside an invisible parent
+    // can have its own visible slice — merged rectangles bridge gaps).
+    const screenW = w * screenPxPerUnit;
+    if (minScreenPx > 0 && screenW < minScreenPx) {
+      // Recurse but skip emission.
+      if (node.children && node.children.length > 0 && depth < maxDepth) {
+        const rangeForChildren = myRange ?? parentRange;
+        for (const child of node.children) {
+          renderPositionFlameNode(svg, child, depth + 1, svgWidth, svgHeight, maxDepth, totalCount, opts, rangeForChildren);
+        }
+      }
+      return;
+    }
     const pct = totalCount > 0 ? ((node.count / totalCount) * 100).toFixed(1) : '0';
+    // Calm depth-ramp coloring: the fill is interpolated between deep
+    // teal (depth=0, outermost) and warm amber (depth=maxDepth, leaf).
+    // No name hashing, no heat overlay. Adjacent rows differ by a small
+    // smooth step so the whole tree reads as one continuous gradient.
+    const fill = colorAtDepth(depth, maxDepth);
 
     const g = svg.ownerDocument.createElementNS('http://www.w3.org/2000/svg', 'g');
     g.setAttribute('class', 'fg-frame');
@@ -481,14 +636,16 @@ function renderPositionFlameNode(svg, node, depth, svgWidth, svgHeight, maxDepth
     rect.setAttribute('x', String(x));
     rect.setAttribute('y', String(y));
     // Rects use the full w / rowHeight (no insets). Adjacent bars touch on
-    // the edge and the 0.3px dark stroke provides the visual separator.
-    // Keeping dimensions exact lets HTML label overlays match rect bounds
-    // without per-pixel coordinate math.
+    // the edge and the soft stroke provides the visual separator. Keeping
+    // dimensions exact lets HTML label overlays match rect bounds without
+    // per-pixel coordinate math.
     rect.setAttribute('width', String(Math.max(0, w)));
     rect.setAttribute('height', String(rowHeight));
-    rect.setAttribute('fill', colorForName(node.name));
-    rect.setAttribute('stroke', '#1a1a2e');
-    rect.setAttribute('stroke-width', '0.3');
+    rect.setAttribute('fill', fill);
+    // Soft stroke — same hue family, slightly lighter. The 0.5 px width
+    // is enough to separate adjacent rects without a hard outline.
+    rect.setAttribute('stroke', strokeAtDepth(depth, maxDepth));
+    rect.setAttribute('stroke-width', '0.5');
     svg.appendChild(g);
     g.appendChild(rect);
 
@@ -507,6 +664,35 @@ function renderPositionFlameNode(svg, node, depth, svgWidth, svgHeight, maxDepth
       text.textContent = '';
       g.appendChild(text);
     }
+  }
+
+  if (myRange && !inBand) {
+    // Out-of-band row: emit a hidden <g> placeholder so the label overlay
+    // (which is keyed on g.fg-frame) keeps a 1:1 mapping and the parent's
+    // data attributes are preserved for hover/click on still-rendered rows.
+    const [x, xEnd] = myRange;
+    const w = xEnd - x;
+    const pct = totalCount > 0 ? ((node.count / totalCount) * 100).toFixed(1) : '0';
+    const g = svg.ownerDocument.createElementNS('http://www.w3.org/2000/svg', 'g');
+    g.setAttribute('class', 'fg-frame fg-frame-virtualized');
+    g.setAttribute('display', 'none');
+    g.dataset.name = node.name;
+    g.dataset.count = String(node.count);
+    g.dataset.pct = pct;
+    g.dataset.startFrac = String(node.xStartFraction);
+    g.dataset.endFrac = String(node.xEndFraction);
+    if (node.minAddr) g.dataset.minAddr = node.minAddr;
+    if (node.maxAddr) g.dataset.maxAddr = node.maxAddr;
+    const rect = svg.ownerDocument.createElementNS('http://www.w3.org/2000/svg', 'rect');
+    rect.setAttribute('x', String(x));
+    rect.setAttribute('y', String(y));
+    rect.setAttribute('width', String(Math.max(0, w)));
+    rect.setAttribute('height', String(rowHeight));
+    rect.setAttribute('fill', colorAtDepth(depth, maxDepth));
+    rect.setAttribute('stroke', strokeAtDepth(depth, maxDepth));
+    rect.setAttribute('stroke-width', '0.5');
+    svg.appendChild(g);
+    g.appendChild(rect);
   }
 
   if (node.children && node.children.length > 0 && depth < maxDepth) {

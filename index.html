@@ -350,6 +350,17 @@
     .hs-time   { color: #6a8a7a; font-size: 10px; }
     .hs-icon   { color: #7ab890; font-weight: 700; text-align: center; }
     .hs-path   { color: #d0e0c0; overflow: hidden; text-overflow: ellipsis; }
+    /* Syntax-color tokens inside the path column. The category gets a
+       distinct function-call hue; keys are teal; values vary by type so
+       hex / number / percent / string are visually separable. */
+    .hs-tok-cat  { color: #c8e6a0; font-weight: 600; }                    /* function-call green */
+    .hs-tok-punct{ color: #5e7a68; }                                      /* dimmed punctuation */
+    .hs-tok-key  { color: #7ab8d0; }                                      /* sky-blue parameter keys */
+    .hs-tok-val  { color: #d0e0c0; }                                      /* default cream value */
+    .hs-tok-num  { color: #e0c878; }                                      /* warm yellow for digits */
+    .hs-tok-hex  { color: #d49ad0; }                                      /* lavender for hex addresses */
+    .hs-tok-pct  { color: #88c0a0; }                                      /* mint for percent values */
+    .hs-tok-str  { color: #c0d0c8; font-style: italic; }                 /* muted italic for freeform strings */
     .hs-meta   { display: inline-flex; gap: 8px; color: #8aa090; font-size: 10px; }
     .hs-size   { min-width: 36px; text-align: right; }
     .hs-elapsed{ min-width: 48px; text-align: right; }
@@ -1526,7 +1537,7 @@
       .fg-loading { color: #8ad8a0; font-size: 11px; display: inline-flex; align-items: center; gap: 6px; }
       .fg-body {
         position: absolute; top: 36px; bottom: 0; left: 0; right: 0;
-        padding: 10px; overflow-y: auto;
+        padding: 10px; overflow: visible;
       }
       .fg-body > * + * { margin-top: 8px; }
       .fg-controls {
@@ -1599,6 +1610,14 @@
         position: relative; min-height: 120px;
         border: 1px solid rgba(90, 145, 110, 0.35);
         border-radius: 8px; background: #0d1810;
+        /* Horizontally clip so a panned row doesn't escape the canvas;
+           vertically auto-scroll so tall thread lists still work. The
+           wheel/pan transforms happen on a child .fg-rows, not the wrap,
+           so the wrap's scroll only kicks in when the natural content
+           height exceeds the wrap's allocated height. */
+        overflow-x: hidden; overflow-y: auto;
+        touch-action: none;  /* let the wheel handler own the gesture */
+        cursor: default;
       }
       .fg-svg { display: none; }
       .fg-tooltip {
@@ -1621,6 +1640,89 @@
       .fg-legend-item { display: flex; align-items: center; gap: 5px; }
       .fg-legend-swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; }
       .fg-frame { cursor: pointer; }
+      .fg-zoom-readout {
+        color: #7ab890; font-size: 11px; font-family: Consolas, monospace;
+        background: rgba(20, 40, 26, 0.6);
+        border: 1px solid rgba(90, 145, 110, 0.25);
+        border-radius: 4px;
+        padding: 3px 8px;
+        user-select: none;
+      }
+
+      /* --- Floating minimap (Option B) --- */
+      .fg-minimap {
+        position: absolute;
+        z-index: 20;
+        width: 200px; height: 150px;
+        background: rgba(10, 22, 14, 0.92);
+        border: 1px solid rgba(90, 145, 110, 0.55);
+        border-radius: 6px;
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
+        display: flex; flex-direction: column;
+        user-select: none;
+        backdrop-filter: blur(2px);
+        -webkit-backdrop-filter: blur(2px);
+      }
+      .fg-minimap[data-corner="br"] { right: 14px; bottom: 14px; }
+      .fg-minimap[data-corner="bl"] { left: 14px;  bottom: 14px; }
+      .fg-minimap[data-corner="tr"] { right: 14px; top: 14px; }
+      .fg-minimap[data-corner="tl"] { left: 14px;  top: 14px; }
+      .fg-minimap-header {
+        display: flex; align-items: center;
+        padding: 4px 6px 4px 8px;
+        border-bottom: 1px solid rgba(90, 145, 110, 0.35);
+        background: rgba(20, 40, 26, 0.6);
+        cursor: move;
+        flex: 0 0 22px;
+        gap: 6px;
+      }
+      .fg-minimap-title {
+        font-size: 10px; font-weight: 700; letter-spacing: 0.06em;
+        text-transform: uppercase; color: #a8e8c0;
+      }
+      .fg-minimap-hint {
+        flex: 1; font-size: 9px; color: #5a7a60; font-family: Consolas, monospace;
+        overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      }
+      .fg-minimap-close {
+        background: transparent; border: none; color: #7ab890;
+        font-size: 14px; line-height: 1; padding: 0 4px; cursor: pointer;
+      }
+      .fg-minimap-close:hover { color: #c8e6a0; }
+      .fg-minimap-content {
+        position: relative; flex: 1; overflow: hidden;
+        background: rgba(5, 14, 8, 0.5);
+      }
+      .fg-minimap-svg {
+        position: absolute; left: 0; top: 0; width: 100%; height: 100%;
+        pointer-events: none;
+      }
+      .fg-minimap-viewport {
+        position: absolute;
+        background: rgba(120, 200, 140, 0.18);
+        border: 1px solid rgba(160, 220, 180, 0.75);
+        border-radius: 2px;
+        cursor: grab;
+        box-sizing: border-box;
+      }
+      .fg-minimap-viewport:hover {
+        background: rgba(120, 200, 140, 0.28);
+        border-color: rgba(180, 230, 200, 0.9);
+      }
+      .fg-minimap-reopen {
+        position: absolute; right: 14px; bottom: 14px;
+        z-index: 20;
+        background: rgba(20, 40, 26, 0.92);
+        border: 1px solid rgba(90, 145, 110, 0.55);
+        color: #a8e8c0;
+        font-size: 10px; font-weight: 700; letter-spacing: 0.06em;
+        text-transform: uppercase;
+        padding: 6px 10px;
+        border-radius: 4px;
+        cursor: pointer;
+        font-family: Consolas, monospace;
+      }
+      .fg-minimap-reopen:hover { background: rgba(35, 70, 45, 0.92); }
 
       /* HTML label overlay (parallels TimelineFlame's ftl-label-overlay).
          The position-based SVG renderer leaves <text> children empty so
@@ -1656,6 +1758,12 @@
         flex: 1 1 auto;
       }
       .fg-frame:hover rect { stroke: #fff; stroke-width: 1; opacity: 0.9; }
+      /* Virtualized (display:none) rows: their rect should never paint,
+         even if a CSS hover rule accidentally lifts it. The display:none
+         on the parent <g> already prevents paint and hit-testing; this
+         is a defensive belt-and-suspenders rule for browsers that leak
+         styling through display:none in rare cases. */
+      .fg-frame-virtualized { display: none !important; pointer-events: none; }
 
       /* --- TimelineFlameView component styles --- */
       .ftl-root {
@@ -1771,11 +1879,28 @@
         scrollbar-gutter: stable;
         background: #0d1810;
         cursor: grab;
+        /* Column flex so the SVG can be pushed to the bottom of the host
+           when the tree is shorter than the host (the spacer absorbs the
+           empty space at the top). For tall trees the host scrolls; the
+           SVG sits in normal flow, naturally extending past the bottom. */
+        display: flex;
+        flex-direction: column;
       }
-      .ftl-canvas-svg { display: block; }
+      /* Empty flex spacer above the SVG — fills the host's top with empty
+         space when the tree is shorter than the host, anchoring the tree
+         to the host's bottom edge. When the tree overflows, this spacer
+         stays at 0px and the host scrolls to expose the SVG. */
+      .ftl-canvas-spacer { flex: 0 0 auto; height: 0; }
+      .ftl-canvas-svg { display: block; flex: 0 0 auto; }
+      /* The label overlay is absolute, but JS positions it at the SVG's
+         top inside the host (`top` = spacer height, `height` = svg height)
+         so labels line up with their rects. For scrolling trees the
+         overlay is set to `top: 0` and grows with the SVG so they scroll
+         together. The :not(.ftl-overlay-scrolling) selector is added by
+         JS for the scrolling case; the default (anchored) state is what
+         most trees use. */
       .ftl-label-overlay {
         position: absolute;
-        top: 0;
         left: 0;
         right: 0;
         pointer-events: none;
@@ -1807,6 +1932,12 @@
         min-width: 0;
         flex: 1 1 auto;
       }
+      /* (Narrow-rect single-character hints removed 2026-07-24: the 1-char
+         hints (`R`, `s`, `o`, …) looked like floating noise because the
+         1.5px-wide rects they belonged to were visually disconnected.
+         Rects below the 14px screen-px threshold now get no label at
+         all — the colored pixel is the visual, hover shows the full
+         name.) */
       .ftl-placeholder {
         position: absolute;
         inset: 0;

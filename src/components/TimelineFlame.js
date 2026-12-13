@@ -43,12 +43,49 @@ import {
 
 const ROW_HEIGHT = 22;
 const FONT_SIZE = 11;
-const MIN_BOX_WIDTH = 2.0;
+// Minimum rendered rect width expressed in screen pixels. Converted to
+// svg-units per-render via `MIN_SCREEN_PX / viewportScale` so a tower
+// stays visible at every zoom level — at 1000× zoom with svgWidth =
+// hostWidth, 1 svg-unit = 1000 screen-px and 1.5 screen-px = 0.0015
+// svg-units (smaller than the old fixed MIN_BOX_WIDTH = 2.0 svg-units
+// would have been rendered). The previous constant made towers
+// disappear into invisibility at high zoom.
+const MIN_SCREEN_PX = 1.5;
 const AXIS_HEIGHT = 28;
 
-const TARGET_SAMPLES_PER_VIEWPORT = 24;
-const MAX_LIFETIME_SAMPLES = TARGET_SAMPLES_PER_VIEWPORT * 1000;
-const INITIAL_OVERVIEW_SAMPLES = 16;
+// Density-aware sampling target. At zoom `z`, the visible viewBox is
+// `1/z` of the full lifetime. A flat 24 samples/visible-viewport gives
+// 24 samples for the whole lifetime at z=1, which is too coarse for
+// deep zoom (z=1000, only 24 samples cover the visible 0.1% — many
+// frames have zero samples). Scale target by log2(z) so it grows
+// monotonically but bounded: z=1 → 24, z=4 → 48, z=16 → 96,
+// z=1000 → ~240.
+const TARGET_SAMPLES_BASE = 24;
+const TARGET_SAMPLES_MAX = 1000;
+
+function densityAwareTarget(scale) {
+  const clampedScale = Math.max(1, Math.min(VIEWPORT_SCALE_MAX, scale));
+  const t = TARGET_SAMPLES_BASE * Math.log2(clampedScale);
+  return Math.max(TARGET_SAMPLES_BASE, Math.min(TARGET_SAMPLES_MAX, Math.round(t)));
+}
+
+// At z=1 we keep 24×1000 = 24 000 samples per thread lifetime; the cap
+// is scale-aware too — at high zoom the user might want up to 24×1000
+// samples visible at once, so cap grows accordingly.
+function lifetimeCapForScale(scale) {
+  return Math.max(TARGET_SAMPLES_BASE * 1000, Math.round(densityAwareTarget(scale) * 1000));
+}
+
+const TARGET_SAMPLES_PER_VIEWPORT = TARGET_SAMPLES_BASE;
+const MAX_LIFETIME_SAMPLES = TARGET_SAMPLES_MAX * 1000; // hard ceiling
+// Initial overview: 64 samples give every leaf frame an xStart/xEnd
+// interval of at least 1/64 ≈ 1.5% of the lifetime = ~20 px on a 1256-px
+// host. At 1.5% the rect is wide enough for a function-suffix label with
+// ellipsis. The old default of 16 produced single-sample leaves with
+// xStart=xEnd (1.5 px floor) and zero readable labels on the bottom of
+// the callstack. 64 is a good middle ground — still fast (single batch
+// fetch) but readable. 128+ is reserved for Refine-button densification.
+const INITIAL_OVERVIEW_SAMPLES = 64;
 const FETCH_BATCH_CAP = 256;
 
 const VIEWPORT_SCALE_MIN = 0.25;
@@ -219,8 +256,9 @@ export default class TimelineFlameView {
     this._refreshAxisViewport();
     this._refreshToolbar();
     this._renderAxis();
-    const want = samples ?? TARGET_SAMPLES_PER_VIEWPORT;
-    this._ensureViewportDensity(fracLo, fracHi, want).catch(() => {});
+    const want = samples ?? densityAwareTarget(this._viewportScale);
+    const cap = lifetimeCapForScale(this._viewportScale);
+    this._ensureViewportDensity(fracLo, fracHi, want, cap).catch(() => {});
   }
 
   onThreadsChanged() {
@@ -263,6 +301,7 @@ export default class TimelineFlameView {
       '</div>',
       '<div class="ftl-body">',
       '  <div class="ftl-canvas-host" id="ftl-canvas-host">',
+      '    <div class="ftl-canvas-spacer" id="ftl-canvas-spacer"></div>',
       '    <svg class="ftl-canvas-svg" id="ftl-canvas-svg" preserveAspectRatio="none"></svg>',
       '    <div class="ftl-label-overlay" id="ftl-label-overlay"></div>',
       '  </div>',
@@ -276,6 +315,7 @@ export default class TimelineFlameView {
     this._axisWrapEl = this._container.querySelector('#ftl-axis-wrap');
     this._axisSvg = this._container.querySelector('#ftl-axis-svg');
     this._canvasHostEl = this._container.querySelector('#ftl-canvas-host');
+    this._canvasSpacerEl = this._container.querySelector('#ftl-canvas-spacer');
     this._canvasSvg = this._container.querySelector('#ftl-canvas-svg');
     this._labelOverlay = this._container.querySelector('#ftl-label-overlay');
     this._labelByFrame = new Map();
@@ -499,13 +539,13 @@ export default class TimelineFlameView {
    * `targetCount` samples distributed across it. Cached samples are
    * reused; missing ones are batched into a single fetch.
    */
-  async _ensureViewportDensity(fracStart, fracEnd, targetCount) {
+  async _ensureViewportDensity(fracStart, fracEnd, targetCount, lifetimeCap = MAX_LIFETIME_SAMPLES) {
     if (this._threadId == null || !this._threadRange) return;
     const range = this._threadRange;
     const a = Math.max(0, Math.min(1, fracStart));
     const b = Math.max(0, Math.min(1, fracEnd));
     if (b <= a) return;
-    const n = Math.max(1, Math.min(MAX_LIFETIME_SAMPLES, Math.round(targetCount)));
+    const n = Math.max(1, Math.min(lifetimeCap, Math.round(targetCount)));
     const positions = computePositionsInRange(n, posAtFraction(range, a), posAtFraction(range, b));
     if (positions.length === 0) return;
 
@@ -518,7 +558,7 @@ export default class TimelineFlameView {
       return;
     }
     // Honour the lifetime cap.
-    const cap = Math.max(0, MAX_LIFETIME_SAMPLES - this._samplesCache.size);
+    const cap = Math.max(0, lifetimeCap - this._samplesCache.size);
     await this._fetchMissingBatch(missing.slice(0, cap));
   }
 
@@ -539,10 +579,13 @@ export default class TimelineFlameView {
 
   _runDensityCheck() {
     if (this._threadId == null || !this._threadRange) return;
-    if (this._samplesCache.size >= MAX_LIFETIME_SAMPLES) return;
+    const cap = lifetimeCapForScale(this._viewportScale);
+    if (this._samplesCache.size >= cap) return;
     const { fracStart, fracEnd } = this._visibleFractionRange();
-    const want = TARGET_SAMPLES_PER_VIEWPORT;
-    this._ensureViewportDensity(fracStart, fracEnd, want).catch(() => {});
+    // Density-aware target: at zoom z, request ~24 × log2(z) samples in
+    // the visible viewBox so deeper zooms get more sample coverage.
+    const want = densityAwareTarget(this._viewportScale);
+    this._ensureViewportDensity(fracStart, fracEnd, want, cap).catch(() => {});
   }
 
   // ---- viewport math ------------------------------------------------------
@@ -646,7 +689,11 @@ export default class TimelineFlameView {
       svg.setAttribute('viewBox', `0 0 ${svgWidth} ${svgHeight}`);
       svg.setAttribute('width', String(svgWidth));
       svg.setAttribute('height', String(svgHeight));
-      if (this._labelOverlay) this._labelOverlay.style.height = `${svgHeight}px`;
+      if (this._labelOverlay) {
+        this._labelOverlay.style.top = '0px';
+        this._labelOverlay.style.height = `${svgHeight}px`;
+      }
+      if (this._canvasSpacerEl) this._canvasSpacerEl.style.height = '0px';
       this._clearLabelOverlay();
       this._applyViewBox();
       return;
@@ -654,6 +701,8 @@ export default class TimelineFlameView {
 
     const tree = buildPositionFlameTree(frames, fractions);
     this._expandedTree = tree;
+    // Coloring is now keyed entirely on depth (calm teal→amber ramp in
+    // FlameGraphRender.colorAtDepth). No per-name heat map.
 
     const depth = (() => {
       let d = 0;
@@ -664,30 +713,93 @@ export default class TimelineFlameView {
       walk(tree, 0);
       return d;
     })();
-    // Always render rows at their natural ROW_HEIGHT so font + padding
-    // never overflow. When the tree is deeper than the host can show,
-    // grow the SVG beyond the host height and let the canvas host scroll
-    // vertically; the renderer anchors the root at the bottom, so a
-    // default scroll-to-bottom reveals the root frame (and any frames
-    // above it that fit in the viewport).
-    this._rowHeight = ROW_HEIGHT;
-    const naturalHeight = (depth + 1) * ROW_HEIGHT;
-    if (naturalHeight > hostHeight) svgHeight = naturalHeight;
+    // Adaptive row height: shallow trees that fit in the host get taller
+    // rows (28px → more breathing room for the 11px font and labels).
+    // Deep trees fall back to the standard 22px row. The SVG sizes to
+    // the tree itself — no empty bands above or below the tree.
+    const SHALLOW_ROW_HEIGHT = 28;
+    const fitsShallow = depth * SHALLOW_ROW_HEIGHT <= hostHeight;
+    this._rowHeight = fitsShallow ? SHALLOW_ROW_HEIGHT : ROW_HEIGHT;
+    // The rendered tree has `depth` rows (depths 1..depth; depth=0 is the
+    // unrendered synthetic root). naturalHeight uses `depth` directly so
+    // the SVG exactly matches the tree's vertical footprint.
+    const naturalHeight = depth * this._rowHeight;
+    // Cap the SVG height at 4× host height. Beyond that, virtualize out
+    // the deepest rows (the visible bottom row always shows; deeper rows
+    // get hidden placeholders so the tree is still navigable).
+    const MAX_SVG_HEIGHT_MULTIPLIER = 4;
+    const maxSvgHeight = hostHeight * MAX_SVG_HEIGHT_MULTIPLIER;
+    const needsVirtualization = naturalHeight > maxSvgHeight;
+    // SVG height sizing:
+    //   - tree shorter than host → svg = hostHeight; tree anchors at the
+    //     bottom of the SVG via the row-y formula, empty space at the top
+    //     (Brendan Gregg convention). The previous code sized the SVG to
+    //     naturalHeight, which left an empty band BELOW the tree inside
+    //     the host — the root row floated above the host bottom by
+    //     (hostHeight - naturalHeight) px and the user reported "the
+    //     bottom frames are not visible".
+    //   - tree taller than host → svg = naturalHeight; the host scrolls.
+    //   - tree WAY taller than 4× host → svg = 4×hostHeight, virtualize.
+    if (naturalHeight > hostHeight) svgHeight = needsVirtualization ? maxSvgHeight : naturalHeight;
+    else svgHeight = hostHeight;
+
+    // Push the SVG to the bottom of the host by inflating a top spacer
+    // when the tree is shorter than the host. The host is `display:
+    // flex; flex-direction: column` so the spacer absorbs the empty
+    // space at the top. For tall trees the spacer stays 0 and the host
+    // scrolls to expose the SVG.
+    const topGap = Math.max(0, hostHeight - svgHeight);
+    if (this._canvasSpacerEl) this._canvasSpacerEl.style.height = `${topGap}px`;
+    // The label overlay is absolute and pinned to the SVG's top inside
+    // the host: top = spacer height, height = svg height. Labels inside
+    // the overlay use absolute top = rectY (SVG-content y), so they line
+    // up with their rects. The host scrolls the whole thing naturally.
+    if (this._labelOverlay) {
+      this._labelOverlay.style.top = `${topGap}px`;
+      this._labelOverlay.style.height = `${svgHeight}px`;
+    }
+
+    // Vertical band: when virtualizing, only emit rows that fit in svgHeight.
+    // The renderer's maxDepthBand caps emission; rows outside the band get
+    // hidden placeholders. Band is anchored to the BOTTOM (root frame is
+    // most important and lives at y = svgHeight - rowHeight).
+    const maxDepthBand = needsVirtualization
+      ? Math.floor(svgHeight / this._rowHeight)
+      : null;
+    const minDepthBand = 0;
 
     const svg = this._canvasSvg;
     while (svg.firstChild) svg.removeChild(svg.firstChild);
     svg.setAttribute('viewBox', `0 0 ${svgWidth} ${svgHeight}`);
     svg.setAttribute('width', String(svgWidth));
     svg.setAttribute('height', String(svgHeight));
-    // Sync the label overlay's height to the SVG so labels at the
-    // bottom (root frame) sit at the bottom of the scrollable area and
-    // scroll with the rest when the user pans up/down.
-    if (this._labelOverlay) this._labelOverlay.style.height = `${svgHeight}px`;
+    // (Label overlay top/height are set above in the spacer block — the
+    // spacer pushes the SVG to the bottom of the host, and the overlay
+    // is pinned to the SVG's top so labels line up with their rects.)
+
+    // Current viewBox width for the screen-px visibility pre-pass. At scale=1
+    // vbW = svgWidth (= hostWidth); at higher scales vbW = hostWidth/scale.
+    // The renderer's screenPxPerUnit = svgWidth / vbW = scale, so screenW
+    // is computed correctly at every zoom.
+    const scale = Math.max(VIEWPORT_SCALE_MIN, Math.min(VIEWPORT_SCALE_MAX, this._viewportScale));
+    const currentVbW = hostWidth / scale;
 
     renderPositionFlameRow(svg, tree, svgWidth, svgHeight, {
       rowHeight: this._rowHeight,
       fontSize: FONT_SIZE,
-      minBoxWidth: MIN_BOX_WIDTH,
+      // Zoom-adaptive floor: convert MIN_SCREEN_PX to svg-units using the
+      // current scale. svgWidth == hostWidth at scale 1, so 1 svg-unit
+      // maps to `scale` screen-px. We want the floor at MIN_SCREEN_PX
+      // screen-px, hence divide by scale. Clamp to a tiny minimum so
+      // zoom-out (scale < 1) doesn't blow up the floor.
+      minBoxWidth: Math.max(MIN_SCREEN_PX / Math.max(0.25, scale), MIN_SCREEN_PX / 1000),
+      // Visibility pre-pass: drop <g> emissions below 1 screen-px wide.
+      // At zoom levels with thousands of nodes (e.g. 1000× on a 200-frame
+      // stack), this cuts the DOM from ~10k to ~120 visible groups.
+      minScreenPx: 1,
+      vbW: currentVbW,
+      minDepth: minDepthBand,
+      maxDepthBand,
       totalCount: tree.count,
       renderText: false,
     });
@@ -764,6 +876,10 @@ export default class TimelineFlameView {
     if (groups.length === 0) return;
     const fragment = document.createDocumentFragment();
     for (const g of groups) {
+      // Virtualized rows still need a label entry in the overlay's Map so
+      // the hover hit-test can find them when the user scrolls them into
+      // view, but we mark them with display:none so they don't paint.
+      const isVirtual = g.getAttribute('display') === 'none';
       const label = document.createElement('div');
       label.className = 'ftl-label';
       const span = document.createElement('span');
@@ -772,6 +888,7 @@ export default class TimelineFlameView {
       span.textContent = name;
       span.title = name;
       label.appendChild(span);
+      if (isVirtual) label.style.display = 'none';
       fragment.appendChild(label);
       this._labelByFrame.set(g, label);
     }
@@ -784,11 +901,21 @@ export default class TimelineFlameView {
   }
 
   /**
-   * Reposition every HTML label so it sits inside the currently-visible
-   * portion (intersection with the viewBox) of its rect. Position and
-   * width are in screen pixels, derived from the rect's viewBox
-   * intersection via screenScale = hostWidth / vbW. No-op if the
-   * viewBox hasn't changed since the last pass.
+   * Reposition every HTML label so it sits at the left edge of the
+   * currently-visible portion of its rect. Position and width are in
+   * screen pixels, derived from the rect's viewBox intersection via
+   * screenScale = hostWidth / vbW. No-op if the viewBox hasn't
+   * changed since the last pass.
+   *
+   * Two-tier text policy:
+   *   screenW ≥ FULL_NAME_PX    → full `module!Function` name
+   *   SUFFIX_MIN_PX ≤ screenW < FULL_NAME_PX  → suffix only (after last `!`)
+   *   screenW < SUFFIX_MIN_PX    → no label (rect itself is the visual)
+   *
+   * Labels are clamped to the rect's width — they never overflow right
+   * past the rect's edge. Greedy overlap suppression prevents two
+   * wide-rect labels in the same row from clobbering each other (the
+   * wider one wins).
    */
   _updateLabelsForViewBox() {
     if (!this._canvasSvg || !this._labelOverlay) return;
@@ -806,18 +933,40 @@ export default class TimelineFlameView {
     if (groups.length === 0) return;
 
     const hostWidth = Math.max(1, this._canvasHostEl?.clientWidth ?? 1);
-    // Vertical coordinates stay in the SVG's intrinsic content space. Deep
-    // trees make the SVG taller and are clipped by the scrolling host; they
-    // are not scaled back down to the host height.
     const xScale = hostWidth / vbW;
     const yScale = 1;
     const rowHeight = this._rowHeight || ROW_HEIGHT;
-    const screenRowHeight = rowHeight * yScale;
-    const minScreenWidth = 10;
-    const fullNameThresholdPx = 60;
-    const visibleLabelsByRow = new Map();
+    // Minimum on-screen width for a label at all. Rects narrower than
+    // this just don't get a label — the colored pixel is the visual.
+    const SUFFIX_MIN_PX = 14;
+    // Width at which the full `module!Function` name is shown; below
+    // this we fall back to the suffix.
+    const FULL_NAME_PX = 50;
+    // Char width estimate for Consolas 11px monospace (the .ftl-label
+    // font). Used to compute label-text width from text length so the
+    // width-clamp is conservative.
+    const CHAR_WIDTH_PX = 6.4;
+    const PADDING_PX = 6;
 
+    // Pick the label text for a given rect width. Returns the empty
+    // string when the rect is too narrow to label (the rect itself is
+    // the visual; the user can hover to see the full name).
+    const computeLabelText = (fullName, screenW) => {
+      if (screenW < SUFFIX_MIN_PX) return '';
+      if (screenW >= FULL_NAME_PX) return fullName;
+      return fullName.split('!').pop() || fullName;
+    };
+
+    // Pass 1: collect every visible candidate grouped by row. Each
+    // candidate carries its rect's visible interval (in svg-units),
+    // its on-screen width, and a back-pointer to its DOM nodes.
+    const candidatesByRow = new Map();
     for (const g of groups) {
+      // Skip virtualized (display:none) placeholder rows. They have
+      // display="none" on the <g> and shouldn't participate in label
+      // re-layout. Their rects are still in the DOM for hover hit-testing
+      // when those rows scroll back into view.
+      if (g.getAttribute('display') === 'none') continue;
       const rect = g.querySelector('rect');
       const label = this._labelByFrame.get(g);
       if (!rect || !label) continue;
@@ -828,29 +977,92 @@ export default class TimelineFlameView {
       const visibleLeft = Math.max(rectX, vbX);
       const visibleRight = Math.min(rectX + rectW, vbX + vbW);
       const visibleWidth = visibleRight - visibleLeft;
-      const screenVisibleWidth = visibleWidth * xScale;
-      const rowLabels = visibleLabelsByRow.get(rectY) ?? [];
-      const overlapsVisibleLabel = rowLabels.some(([left, right]) =>
-        visibleLeft < right && visibleRight > left);
-      if (screenVisibleWidth < minScreenWidth || overlapsVisibleLabel) {
+      if (visibleWidth <= 0) {
+        // Outside the viewBox entirely; hide its label.
         if (label.style.display !== 'none') label.style.display = 'none';
         continue;
       }
-      rowLabels.push([visibleLeft, visibleRight]);
-      visibleLabelsByRow.set(rectY, rowLabels);
-      if (label.style.display === 'none') label.style.display = '';
-      const screenLeft = (visibleLeft - vbX) * xScale;
-      const screenTop = rectY * yScale;
-      label.style.left = `${screenLeft}px`;
-      label.style.top = `${screenTop}px`;
-      label.style.width = `${screenVisibleWidth}px`;
-      label.style.height = `${Math.max(1, rectH * yScale)}px`;
+      const screenVisibleWidth = visibleWidth * xScale;
       const fullName = g.dataset.name ?? '';
-      const desiredText = screenVisibleWidth > fullNameThresholdPx
-        ? fullName
-        : (fullName.split('!').pop() || fullName);
-      const span = label.querySelector('.ftl-label-text');
-      if (span && span.textContent !== desiredText) span.textContent = desiredText;
+      const text = computeLabelText(fullName, screenVisibleWidth);
+      if (!text) {
+        // Rect too narrow to label — hide any previous label and skip.
+        if (label.style.display !== 'none') label.style.display = 'none';
+        continue;
+      }
+      // Precompute the label's screen-px width (the rendered text width).
+      // Used for greedy overlap suppression.
+      const labelTextWidth = text.length * CHAR_WIDTH_PX + PADDING_PX;
+      const bucket = candidatesByRow.get(rectY) ?? [];
+      bucket.push({
+        g, rect, label, rectH,
+        visibleLeft, visibleRight,
+        screenVisibleWidth,
+        fullName,
+        text,
+        labelTextWidth,
+      });
+      candidatesByRow.set(rectY, bucket);
+    }
+
+    // Pass 2: per-row greedy interval scheduling. Two wide-rect labels
+    // in the same row would visually overlap; the wider one wins its
+    // slot, the other is hidden. No gap-fill: the rect's color and the
+    // narrow label-rect boundary make it clear which frame is which.
+    for (const [rectY, bucket] of candidatesByRow) {
+      // Hide all labels in this row — we'll unhide the accepted ones.
+      // This is correct on incremental updates (a previously-accepted
+      // label may be rejected this pass).
+      for (const c of bucket) {
+        if (c.label.style.display !== 'none') c.label.style.display = 'none';
+      }
+
+      // Sort by visible width desc, then by left asc as a stable
+      // tiebreak so render order is deterministic across calls.
+      const sorted = bucket.slice().sort((a, b) => {
+        const aw = a.visibleRight - a.visibleLeft;
+        const bw = b.visibleRight - b.visibleLeft;
+        if (bw !== aw) return bw - aw;
+        return a.visibleLeft - b.visibleLeft;
+      });
+
+      // Greedy pick: a label is accepted if its LABEL interval
+      // ([visibleLeft, visibleLeft + labelTextWidth/xScale]) does not
+      // overlap any already-accepted label's LABEL interval. The label
+      // sits at the rect's left edge (no repositioning), so we never
+      // place labels in empty middle space — they belong to their rect.
+      const accepted = [];
+      for (const c of sorted) {
+        const cLabelRight = c.visibleLeft + (c.labelTextWidth / xScale);
+        const overlaps = accepted.some(a => {
+          const aLabelRight = a.visibleLeft + (a.labelTextWidth / xScale);
+          return c.visibleLeft < aLabelRight && cLabelRight > a.visibleLeft;
+        });
+        if (!overlaps) accepted.push(c);
+      }
+
+      // Pass 3: position every accepted label. The label div's width is
+      // clamped to the rect's screen-px width so it never extends past
+      // the rect's right edge — labels stay anchored to their frame.
+      for (const c of accepted) {
+        if (c.label.style.display === 'none') c.label.style.display = '';
+        const screenLeft = (c.visibleLeft - vbX) * xScale;
+        c.label.style.left = `${screenLeft}px`;
+        c.label.style.top = `${rectY * yScale}px`;
+        // Label div width = the rect's visible screen-px width. This is
+        // the maximum space the text can occupy; the inner span uses
+        // text-overflow: ellipsis to truncate when the text is wider
+        // than the div. (Previously we used Math.min(labelTextWidth,
+        // screenVisibleWidth), which clamped the div to the text-width
+        // ESTIMATE — and CHAR_WIDTH_PX (6.4) underestimates Consolas 11px
+        // by ~4%, so any name within ~3% of the rect width got the
+        // ellipsis even though the rect itself was 1256 px wide and
+        // had plenty of room.)
+        c.label.style.width = `${Math.max(0, c.screenVisibleWidth)}px`;
+        c.label.style.height = `${Math.max(1, c.rectH * yScale)}px`;
+        const span = c.label.querySelector('.ftl-label-text');
+        if (span && span.textContent !== c.text) span.textContent = c.text;
+      }
     }
   }
 
@@ -889,8 +1101,13 @@ export default class TimelineFlameView {
   async _refineCurrentViewport() {
     if (this._threadId == null || !this._threadRange) return;
     const { fracStart, fracEnd } = this._visibleFractionRange();
-    const want = Math.min(MAX_LIFETIME_SAMPLES, TARGET_SAMPLES_PER_VIEWPORT * Math.ceil(this._viewportScale));
-    await this._ensureViewportDensity(fracStart, fracEnd, want);
+    // Density-aware refine: 2× the live density-aware target, capped at
+    // the scale-aware lifetime cap. Gives the user more samples than the
+    // passive density check would, but never exceeds the per-thread cap.
+    const baseWant = densityAwareTarget(this._viewportScale);
+    const cap = lifetimeCapForScale(this._viewportScale);
+    const want = Math.min(cap, baseWant * 2);
+    await this._ensureViewportDensity(fracStart, fracEnd, want, cap);
     this.onRecordRefine?.({
       threadId: this._threadId,
       viewStart: posAtFraction(this._threadRange, fracStart),

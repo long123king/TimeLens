@@ -54,7 +54,8 @@ export default class ApiClient {
     this._queue = [];           // { id, fn, resolve, reject, priority, label, path }
     this._processing = false;
     this._activeController = null;
-    this._activeLabel = '';     // label of currently-processing item (for debug UI)
+    this._activeLabel = '';
+    this._activePath = '';     // label of currently-processing item (for debug UI)
     this._activeStart = 0;      // timestamp when current item started
     this._nextId = 1;
     this._history = [];         // [{ id, label, priority, path, startTime, endTime, elapsedMs, status, error? }]
@@ -228,6 +229,7 @@ export default class ApiClient {
       queueLength: this._queue.length,
       activeAborted: this._activeController?.signal?.aborted ?? false,
       activeLabel: this._activeLabel,
+      activePath: this._activePath,         // full URL of in-flight request
       activeStart: this._activeStart,
       items: this._queue.map(item => ({
         id: item.id,
@@ -283,6 +285,7 @@ export default class ApiClient {
       const item = this._queue.shift();
       this._activeController = new AbortController();
       this._activeLabel = item.label;
+      this._activePath = item._path || item.label;
       this._activeStart = Date.now();
       try {
         const result = await item.fn(this._activeController.signal);
